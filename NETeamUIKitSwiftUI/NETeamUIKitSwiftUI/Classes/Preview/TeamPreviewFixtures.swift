@@ -139,12 +139,11 @@ public enum TeamPreviewFixtures {
     shouldShowMemberRoleBadge: { context in
       context.member.role == .owner || context.member.role == .manager
     },
-    memberRowContentProvider: NETeamSwiftUIConfig.eraseMemberRowContent { context in
+    memberRowContentProvider: NETeamSwiftUIConfig.eraseMemberRowContent { context -> Text? in
       if context.displayScope == .selection {
-        Text(context.member.displayName)
-      } else {
-        nil
+        return Text(context.member.displayName)
       }
+      return nil
     }
   )
 

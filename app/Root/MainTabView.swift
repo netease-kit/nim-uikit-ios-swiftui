@@ -2,7 +2,7 @@
 // Use of this source code is governed by a MIT license that can be
 // found in the LICENSE file.
 
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import SwiftUI
 import UIKit
 
@@ -13,10 +13,18 @@ struct MainTabView: View {
     @EnvironmentObject var environment: AppEnvironment
     private let chatBoundaryService = ExampleChatNativeBoundaryService.shared
     private let sessionOwnerID: UUID?
+    private let usesAdaptiveShell: Bool
     @State private var activationOwnerID: UUID?
 
     init(sessionOwnerID: UUID? = nil) {
         self.sessionOwnerID = sessionOwnerID
+        // The adaptive shell is the normal foldable experience, not an opt-in
+        // experiment: a foldable device gets it on a plain launch. The gate only
+        // answers "is this a foldable host" (scene geometry first, Duo model as
+        // the documented fallback), so non-foldable devices keep the legacy
+        // TabView and third-party SDK hosts keep NEBaseUIKitSwiftUI.NEAdaptiveDeviceGate's own
+        // default.
+        usesAdaptiveShell = NEBaseUIKitSwiftUI.NEAdaptiveDeviceGate.isFoldableDevice
     }
 
     private var resolvedSessionOwnerID: UUID {
@@ -24,6 +32,45 @@ struct MainTabView: View {
     }
 
     var body: some View {
+        Group {
+            if usesAdaptiveShell {
+                if let account = environment.currentAccount, !account.isEmpty {
+                    AdaptiveMainTabContent(
+                        routeState: routeState,
+                        login: .init(generation: resolvedSessionOwnerID, accountID: account)
+                    )
+                    .id(resolvedSessionOwnerID)
+                }
+            } else {
+                legacyTabContent
+            }
+        }
+        .accentColor(environment.themeMode == .normal ? NEUIKitSwiftUIStyle.ColorToken.normalTheme : NEUIKitSwiftUIStyle.ColorToken.funTheme)
+        .modifier(ExampleChatMediaPickerModifier(service: chatBoundaryService))
+        .modifier(ExampleChatLocationPickerModifier(service: chatBoundaryService))
+        .modifier(ExampleChatCameraCaptureModifier(service: chatBoundaryService))
+        .modifier(ExampleChatVideoPreviewModifier(service: chatBoundaryService))
+        .modifier(ExampleChatFilePreviewModifier(service: chatBoundaryService))
+        .onAppear {
+            if !usesAdaptiveShell { activateCurrentSessionOwnerIfNeeded() }
+            routeState.onAppear()
+        }
+        .onChange(of: environment.loginSessionID) { _ in
+            if !usesAdaptiveShell { activateCurrentSessionOwnerIfNeeded() }
+        }
+        .onChange(of: routeState.selectedTab) { selectedTab in
+            guard !usesAdaptiveShell, resolvedSessionOwnerID == environment.loginSessionID else { return }
+            ExampleChatRouteHostActivation.activate(selectedTab, ownerID: resolvedSessionOwnerID)
+        }
+        .onDisappear {
+            if !usesAdaptiveShell, let activationOwnerID {
+                ExampleChatRouteHostActivation.reset(ownerID: activationOwnerID)
+            }
+            routeState.onDisappear()
+        }
+    }
+
+    private var legacyTabContent: some View {
         TabView(selection: $routeState.selectedTab) {
             ConversationTabRootView(
                 isActive: routeState.selectedTab == .conversation,
@@ -57,12 +104,6 @@ struct MainTabView: View {
                 }
                 .tag(AppTab.mine)
         }
-        .accentColor(environment.themeMode == .normal ? NEUIKitSwiftUIStyle.ColorToken.normalTheme : NEUIKitSwiftUIStyle.ColorToken.funTheme)
-        .modifier(ExampleChatMediaPickerModifier(service: chatBoundaryService))
-        .modifier(ExampleChatLocationPickerModifier(service: chatBoundaryService))
-        .modifier(ExampleChatCameraCaptureModifier(service: chatBoundaryService))
-        .modifier(ExampleChatVideoPreviewModifier(service: chatBoundaryService))
-        .modifier(ExampleChatFilePreviewModifier(service: chatBoundaryService))
         .background {
             if #available(iOS 26.0, *) {
                 ModernTabBarRedDotBridge(
@@ -72,28 +113,6 @@ struct MainTabView: View {
                 .frame(width: 0, height: 0)
                 .allowsHitTesting(false)
             }
-        }
-        .onAppear {
-            activateCurrentSessionOwnerIfNeeded()
-            routeState.onAppear()
-        }
-        .onChange(of: environment.loginSessionID) { _ in
-            activateCurrentSessionOwnerIfNeeded()
-        }
-        .onChange(of: routeState.selectedTab) { selectedTab in
-            guard resolvedSessionOwnerID == environment.loginSessionID else {
-                return
-            }
-            ExampleChatRouteHostActivation.activate(
-                selectedTab,
-                ownerID: resolvedSessionOwnerID
-            )
-        }
-        .onDisappear {
-            if let activationOwnerID {
-                ExampleChatRouteHostActivation.reset(ownerID: activationOwnerID)
-            }
-            routeState.onDisappear()
         }
     }
 
@@ -196,7 +215,7 @@ private final class ModernTabBarRedDotController: UIViewController {
             let dot = tabBar.viewWithTag(tag) ?? UIView(frame: .zero)
             dot.tag = tag
             dot.layer.cornerRadius = 3
-            dot.backgroundColor = .red
+            dot.backgroundColor = UIColor(NEUIKitSwiftUIStyle.ColorToken.red)
             dot.isUserInteractionEnabled = false
             dot.accessibilityIdentifier = "id.bageDot"
             dot.frame = redDotFrame(

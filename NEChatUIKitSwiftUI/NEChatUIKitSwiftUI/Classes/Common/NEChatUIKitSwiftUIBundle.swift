@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 import Foundation
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import class UIKit.UIImage
 
 public enum NEChatUIKitSwiftUIBundle {
@@ -64,8 +64,8 @@ public enum NEChatUIKitSwiftUIBundle {
     append(bundle, to: &bundles, seen: &seen)
     appendNestedBundles(in: bundle, to: &bundles, seen: &seen)
     appendNestedBundles(in: Bundle(for: BundleToken.self), to: &bundles, seen: &seen)
-    append(NECommonUIKitSwiftUIBundle.bundle, to: &bundles, seen: &seen)
-    appendNestedBundles(in: NECommonUIKitSwiftUIBundle.bundle, to: &bundles, seen: &seen)
+    append(NEBaseUIKitSwiftUIBundle.bundle, to: &bundles, seen: &seen)
+    appendNestedBundles(in: NEBaseUIKitSwiftUIBundle.bundle, to: &bundles, seen: &seen)
 
     append(Bundle.main, to: &bundles, seen: &seen)
     appendNestedBundles(in: Bundle.main, to: &bundles, seen: &seen)

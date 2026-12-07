@@ -2,13 +2,17 @@
 // Use of this source code is governed by a MIT license that can be
 // found in the LICENSE file.
 
+import NEChatKit
 import NEChatUIKitSwiftUI
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import NETeamUIKitSwiftUI
 import NIMSDK
 import SwiftUI
 
 public struct ContactListView: View {
+  @Environment(\.contactPresentationActions) private var presentationActions
+  @Environment(\.neAdaptiveViewport) private var adaptiveViewport
+  @Environment(\.neAdaptiveSectionID) private var adaptiveSectionID
   @StateObject private var viewModel: ContactListViewModel
   @State private var searchText = ""
   @State private var fallbackRoute: ContactRouteRequest?
@@ -19,11 +23,58 @@ public struct ContactListView: View {
   @State private var teamChatPushTitle: String?
   private let token: ContactThemeToken
 
+
   @MainActor
   public init(viewModel: ContactListViewModel,
               token: ContactThemeToken? = nil) {
     _viewModel = StateObject(wrappedValue: viewModel)
     self.token = token ?? viewModel.config.themeToken
+  }
+
+  /// 折叠屏展开竖屏：通讯录顶部按钮落进系统侧边状态区，按 Swift 的做法改由侧栏承载。
+  @ObservedObject private var railActionCenter = NEAdaptiveRailHeaderActionCenter.shared
+
+  /// 侧栏动作真的挂上了才隐藏页内按钮；注册失败时保留页内按钮，避免“按钮消失”。
+  private var railHeaderActionsAttached: Bool {
+    usesRailHeaderActions && !railActionCenter.actions(forSection: adaptiveSectionID).isEmpty
+  }
+
+  private var usesRailHeaderActions: Bool {
+    adaptiveViewport?.migratesHeaderActionsToRail == true
+  }
+
+  private var railHeaderActionsKey: String {
+    let config = viewModel.config
+    return "\(usesRailHeaderActions)|\(token.styleMode)|\(config.showTitleBar)|\(config.showSearchEntry)|\(config.showAddEntry)"
+  }
+
+  private func syncRailHeaderActions() {
+    guard usesRailHeaderActions, viewModel.config.showTitleBar else {
+      NEAdaptiveRailHeaderActionCenter.shared.clear(owner: "contactHeader")
+      return
+    }
+    var actions = [NEAdaptiveRailHeaderAction]()
+    if token.styleMode == .normal, viewModel.config.showSearchEntry {
+      actions.append(NEAdaptiveRailHeaderAction(
+        id: "contact.search",
+        title: NEContactUIKitSwiftUIBundle.localized("search", value: "Search"),
+        systemImage: "magnifyingglass",
+        isRootPageAction: true
+      ) {
+        viewModel.openSearchContact()
+      })
+    }
+    if viewModel.config.showAddEntry {
+      actions.append(NEAdaptiveRailHeaderAction(
+        id: "contact.add",
+        title: NEContactUIKitSwiftUIBundle.localized("add_friend", value: "Add Contacts"),
+        systemImage: "plus",
+        isRootPageAction: true
+      ) {
+        viewModel.openAddFriend()
+      })
+    }
+    NEAdaptiveRailHeaderActionCenter.shared.set(actions, owner: "contactHeader", sectionID: adaptiveSectionID)
   }
 
   public var body: some View {
@@ -34,7 +85,8 @@ public struct ContactListView: View {
           config: viewModel.config,
           token: token,
           onSearch: viewModel.openSearchContact,
-          onAdd: viewModel.openAddFriend
+          onAdd: viewModel.openAddFriend,
+          hidesNavigationActions: railHeaderActionsAttached
         )
       }
 
@@ -50,7 +102,8 @@ public struct ContactListView: View {
     .toolbar(.hidden, for: .navigationBar)
     .navigationDestination(isPresented: fallbackRouteIsPresentedBinding) {
       if let route = fallbackRoute {
-        ContactRouteDestinationView(request: route, token: token, onRouteRequest: { kind in
+        ContactRouteDestinationView(request: route, token: token,
+                                   onRouteRequest: { kind in
           switch kind {
           case .chat(let accountId, let title):
             chatPushAccountId = accountId
@@ -63,7 +116,10 @@ public struct ContactListView: View {
             break
           }
           fallbackRoute = nil
-        })
+        },
+                                   searchPageProvider: viewModel.config.searchPageProvider)
+          .contactPresentationActions(nil)
+          .neAdaptivePageLifecycleScope(nil)
           .neContactHideTabBarOnSubpage()
       }
     }
@@ -78,6 +134,8 @@ public struct ContactListView: View {
           ),
           token: chatConfig.themeToken
         )
+          .contactPresentationActions(nil)
+          .neAdaptivePageLifecycleScope(nil)
           .neContactHideTabBarOnSubpage()
       }
     }
@@ -92,11 +150,34 @@ public struct ContactListView: View {
           ),
           token: chatConfig.themeToken
         )
+          .contactPresentationActions(nil)
+          .neAdaptivePageLifecycleScope(nil)
           .neContactHideTabBarOnSubpage()
       }
     }
-    .onAppear { viewModel.onAppear() }
-    .onDisappear { viewModel.onDisappear() }
+    .neAdaptivePageLifecycle(onAppear: {
+      viewModel.onAppear()
+      syncRailHeaderActions()
+    }, onDisappear: {
+      viewModel.onDisappear()
+      NEAdaptiveRailHeaderActionCenter.shared.clear(owner: "contactHeader")
+    })
+    .onChange(of: railHeaderActionsKey) { _ in
+      syncRailHeaderActions()
+    }
+    .onChange(of: adaptiveViewport?.revision) { _ in
+      // 旋转/分栏几何变化后重新同步侧栏动作，不能等下一次 tab 切换。
+      syncRailHeaderActions()
+    }
+    .onChange(of: usesRailHeaderActions) { _ in
+      // 旋转导致是否迁移翻转时立即同步；横屏回去要清掉侧栏动作，避免页内/侧栏重复。
+      syncRailHeaderActions()
+    }
+    .onAppear {
+      // 首次布局的 viewport 可能晚于 onAppear 就绪，下一轮 runloop 再兜一次。
+      DispatchQueue.main.async { syncRailHeaderActions() }
+    }
+
     .onChange(of: searchText) { text in
       viewModel.setSearchText(text)
     }
@@ -104,7 +185,11 @@ public struct ContactListView: View {
       guard let route else {
         return
       }
-      fallbackRoute = route
+      if let presentationActions {
+        presentationActions.open(route)
+      } else {
+        fallbackRoute = route
+      }
       viewModel.consumePendingRoute()
     }
     .neCommonTransientOverlay(
@@ -130,7 +215,7 @@ public struct ContactListView: View {
 
   private var fallbackRouteIsPresentedBinding: Binding<Bool> {
     Binding(
-      get: { fallbackRoute != nil },
+      get: { presentationActions == nil && fallbackRoute != nil },
       set: { isPresented in
         if !isPresented {
           fallbackRoute = nil
@@ -141,7 +226,7 @@ public struct ContactListView: View {
 
   private var chatPushIsPresentedBinding: Binding<Bool> {
     Binding(
-      get: { chatPushAccountId != nil },
+      get: { presentationActions == nil && chatPushAccountId != nil },
       set: { isPresented in
         if !isPresented {
           chatPushAccountId = nil
@@ -153,7 +238,7 @@ public struct ContactListView: View {
 
   private var teamChatPushIsPresentedBinding: Binding<Bool> {
     Binding(
-      get: { teamChatPushTeamId != nil },
+      get: { presentationActions == nil && teamChatPushTeamId != nil },
       set: { isPresented in
         if !isPresented {
           teamChatPushTeamId = nil
@@ -229,6 +314,8 @@ public struct ContactListView: View {
             Color.clear
               .frame(height: 12)
           }
+          // 让出右侧索引轨道，避免行尾箭头与字母索引贴在一起（对齐 Swift 原生 section index）。
+          .padding(.trailing, ContactIndexBarView.laneWidth)
         }
         .scrollDismissesKeyboard(.immediately)
         .background(token.pageBackground)
@@ -260,7 +347,6 @@ public struct ContactListView: View {
               }
             }
           }
-          .padding(.trailing, 2)
         }
       }
     }
@@ -280,7 +366,7 @@ public struct ContactListView: View {
       viewModel.openSearchContact()
     } label: {
       HStack(spacing: 8) {
-        Image("fun_search", bundle: NECommonUIKitSwiftUIBundle.bundle)
+        Image("fun_search", bundle: NEBaseUIKitSwiftUIBundle.bundle)
           .renderingMode(.original)
           .resizable()
           .scaledToFit()
@@ -309,21 +395,35 @@ private extension View {
   }
 }
 
-private struct ContactRouteDestinationView: View {
+public struct ContactRouteDestinationView: View {
   var request: ContactRouteRequest
   var token: ContactThemeToken
   var onRouteRequest: ((ContactRouteRequest.Kind) -> Void)?
+  var searchPageProvider: ((ContactThemeToken, @escaping (ContactRouteRequest.Kind) -> Void) -> AnyView)?
 
-  var body: some View {
+  public init(request: ContactRouteRequest, token: ContactThemeToken,
+              onRouteRequest: ((ContactRouteRequest.Kind) -> Void)? = nil,
+              searchPageProvider: ((ContactThemeToken, @escaping (ContactRouteRequest.Kind) -> Void) -> AnyView)? = nil) {
+    self.request = request; self.token = token
+    self.onRouteRequest = onRouteRequest
+    self.searchPageProvider = searchPageProvider
+  }
+
+  public var body: some View {
     switch request.kind {
     case .addFriend:
       ContactFindFriendView(token: token, onOpenChat: { chatAccountId, chatTitle in
         onRouteRequest?(.chat(accountId: chatAccountId, title: chatTitle))
       })
     case .searchContact:
-      ContactSearchView(viewModel: ContactSearchViewModel(), token: token, onOpenChat: { chatAccountId, chatTitle in
-        onRouteRequest?(.chat(accountId: chatAccountId, title: chatTitle))
-      })
+      // 对齐 Swift：通讯录搜索复用会话搜索（好友/讨论组/群）；宿主未注入时退回用户搜索。
+      if let searchPageProvider {
+        searchPageProvider(token) { kind in onRouteRequest?(kind) }
+      } else {
+        ContactSearchView(viewModel: ContactSearchViewModel(), token: token, onOpenChat: { chatAccountId, chatTitle in
+          onRouteRequest?(.chat(accountId: chatAccountId, title: chatTitle))
+        })
+      }
     case .validation:
       ValidationListView(viewModel: ValidationListViewModel(), token: token)
     case .blackList:
@@ -419,6 +519,8 @@ private struct ContactTeamListChatHostView: View {
           ),
           token: config.themeToken
         )
+        .contactPresentationActions(nil)
+          .neAdaptivePageLifecycleScope(nil)
         .neContactHideTabBarOnSubpage()
       }
     }
@@ -451,17 +553,36 @@ private extension ContactEntryState {
 
 private struct ContactAIRobotListHostView: View {
   var token: ContactThemeToken
+  @State private var robotStack: [AIRobotRouteState] = [
+    AIRobotRouteState(kind: .list, sourceURL: ContactAIRobotListRouter)
+  ]
   @State private var pushedRoute: ContactAIRobotPushedRoute?
 
   var body: some View {
     let chatToken: ChatThemeToken = token.styleMode == .fun ? .fun : .normal
-    AIRobotEntryView(token: chatToken) { route in
-      openRoute(route)
+    ZStack {
+      if let state = robotStack.last {
+        if state.kind == .list {
+          AIRobotEntryView(token: chatToken, onRoute: openRoute)
+        } else {
+          AIRobotRouteView(
+            state: state,
+            token: chatToken,
+            avatarSelectionHandler: ChatSwiftUIConfigCenter.shared.current().avatarSelectionHandler,
+            configClipboardHandler: ChatSwiftUIConfigCenter.shared.current().aiRobotConfigClipboardHandler,
+            onRoute: openRoute,
+            onDismiss: popRobotRoute
+          )
+          .id(state.id)
+        }
+      }
     }
     .navigationDestination(isPresented: pushedRouteIsPresentedBinding) {
       if let pushedRoute {
         destination(for: pushedRoute.route, token: chatToken)
           .id(pushedRoute.id)
+          .contactPresentationActions(nil)
+          .neAdaptivePageLifecycleScope(nil)
       }
     }
   }
@@ -477,6 +598,7 @@ private struct ContactAIRobotListHostView: View {
     )
   }
 
+  @MainActor
   @ViewBuilder
   private func destination(for route: NEChatSwiftUIRoute, token: ChatThemeToken) -> some View {
     switch route {
@@ -495,7 +617,11 @@ private struct ContactAIRobotListHostView: View {
       .neCommonRequestsTabBarHidden()
     case let .botSubSessionList(context):
       BotSubSessionListView(
-        viewModel: BotSubSessionListViewModel(context: context, config: currentChatConfig()),
+        viewModel: BotSubSessionListViewModel(
+          context: context,
+          config: currentChatConfig(),
+          networkOperationGuard: { NEContactNetworkGuard.allowsNetworkOperation }
+        ),
         token: token,
         onRoute: openRoute
       )
@@ -518,7 +644,18 @@ private struct ContactAIRobotListHostView: View {
   }
 
   private func openRoute(_ route: NEChatSwiftUIRoute) {
-    pushedRoute = ContactAIRobotPushedRoute(route: route)
+    if case let .aiRobot(state) = route {
+      robotStack.append(state)
+    } else {
+      pushedRoute = ContactAIRobotPushedRoute(route: route)
+    }
+  }
+
+  private func popRobotRoute() {
+    guard robotStack.count > 1 else {
+      return
+    }
+    robotStack.removeLast()
   }
 
   private func currentChatConfig() -> ChatSwiftUIConfig {
@@ -550,6 +687,8 @@ private struct ContactAIRobotRouteStackView: View {
       if let childRoute {
         destination(for: childRoute.route)
           .id(childRoute.id)
+          .contactPresentationActions(nil)
+          .neAdaptivePageLifecycleScope(nil)
       }
     }
   }
@@ -575,7 +714,9 @@ private struct ContactAIRobotRouteStackView: View {
         avatarSelectionHandler: avatarSelectionHandler,
         configClipboardHandler: configClipboardHandler,
         onRoute: onRoute,
-        onDismiss: onDismiss
+        onDismiss: {
+          childRoute = nil
+        }
       )
       .neCommonRequestsTabBarHidden()
     default:

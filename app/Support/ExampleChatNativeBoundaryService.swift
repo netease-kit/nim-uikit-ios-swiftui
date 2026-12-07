@@ -13,7 +13,7 @@ import ImageIO
 import MapKit
 import NEChatKit
 import NEChatUIKitSwiftUI
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import NETeamUIKitSwiftUI
 import NIMSDK
 import Photos
@@ -55,6 +55,7 @@ final class ExampleChatNativeBoundaryService: ObservableObject {
     private var avatarSelectionCompletions = [String: (Result<ChatAvatarSelectionResult, Error>) -> Void]()
     private var teamAvatarSelectionCompletions = [String: (Result<TeamAvatarSelectionResult, Error>) -> Void]()
     private weak var urlActionAlertController: UIAlertController?
+    private weak var avatarSourceChoiceAlertController: UIAlertController?
     private var urlActionPresentationGeneration = 0
 
     private init() {}
@@ -227,7 +228,9 @@ final class ExampleChatNativeBoundaryService: ObservableObject {
             Task { @MainActor in
                 let avatarRequest = ExampleChatAvatarSelectionRequest(request: request)
                 self?.avatarSelectionCompletions[avatarRequest.id] = completion
-                self?.pendingAvatarSourceChoice = ExampleAvatarSourceChoiceRequest(target: .chatAvatar(avatarRequest))
+                self?.presentAvatarSourceChoice(
+                    ExampleAvatarSourceChoiceRequest(target: .chatAvatar(avatarRequest))
+                )
             }
         }
     }
@@ -237,7 +240,9 @@ final class ExampleChatNativeBoundaryService: ObservableObject {
             Task { @MainActor in
                 let avatarRequest = ExampleTeamAvatarSelectionRequest(request: request)
                 self?.teamAvatarSelectionCompletions[avatarRequest.id] = completion
-                self?.pendingAvatarSourceChoice = ExampleAvatarSourceChoiceRequest(target: .teamAvatar(avatarRequest))
+                self?.presentAvatarSourceChoice(
+                    ExampleAvatarSourceChoiceRequest(target: .teamAvatar(avatarRequest))
+                )
             }
         }
     }
@@ -263,6 +268,8 @@ final class ExampleChatNativeBoundaryService: ObservableObject {
             try await Self.saveImageFileToPhotoLibrary(localURL)
         case .video:
             try await Self.saveVideoFileToPhotoLibrary(localURL)
+        @unknown default:
+            throw ExampleChatNativeBoundaryError.unsupportedMedia
         }
     }
 
@@ -377,6 +384,7 @@ final class ExampleChatNativeBoundaryService: ObservableObject {
             return
         }
         pendingAvatarSourceChoice = nil
+        avatarSourceChoiceAlertController = nil
 
         switch (source, request.target) {
         case let (.camera, .chatAvatar(avatarRequest)):
@@ -460,12 +468,85 @@ final class ExampleChatNativeBoundaryService: ObservableObject {
             return
         }
         pendingAvatarSourceChoice = nil
+        avatarSourceChoiceAlertController = nil
 
         switch request.target {
         case let .chatAvatar(avatarRequest):
             completeAvatarSelection(avatarRequest, result: .success(nil))
         case let .teamAvatar(avatarRequest):
             completeTeamAvatarSelection(avatarRequest, result: .success(nil))
+        }
+    }
+
+    private func presentAvatarSourceChoice(_ request: ExampleAvatarSourceChoiceRequest) {
+        if pendingAvatarSourceChoice != nil {
+            cancelAvatarSourceChoice()
+        }
+        pendingAvatarSourceChoice = request
+        presentAvatarSourceChoiceIfPossible(requestID: request.id, remainingAttempts: 12)
+    }
+
+    private func presentAvatarSourceChoiceIfPossible(requestID: String,
+                                                     remainingAttempts: Int) {
+        guard pendingAvatarSourceChoice?.id == requestID,
+              avatarSourceChoiceAlertController == nil else {
+            return
+        }
+        guard let presenter = Self.topViewController(),
+              presenter.viewIfLoaded?.window != nil,
+              !presenter.isBeingDismissed else {
+            retryAvatarSourceChoicePresentation(
+                requestID: requestID,
+                remainingAttempts: remainingAttempts
+            )
+            return
+        }
+
+        let alert = UIAlertController(title: nil, message: nil, preferredStyle: .actionSheet)
+        alert.addAction(UIAlertAction(
+            title: NEBaseUIKitSwiftUIBundle.localized("take_picture", fallback: "Photo"),
+            style: .default
+        ) { [weak self] _ in
+            self?.selectAvatarSource(.camera)
+        })
+        alert.addAction(UIAlertAction(
+            title: NEBaseUIKitSwiftUIBundle.localized("select_from_album", fallback: "Album"),
+            style: .default
+        ) { [weak self] _ in
+            self?.selectAvatarSource(.album)
+        })
+        alert.addAction(UIAlertAction(
+            title: NEBaseUIKitSwiftUIBundle.localized("cancel", fallback: "Cancel"),
+            style: .cancel
+        ) { [weak self] _ in
+            self?.cancelAvatarSourceChoice()
+        })
+        if UIDevice.current.userInterfaceIdiom == .pad,
+           let popover = alert.popoverPresentationController {
+            popover.sourceView = presenter.view
+            popover.sourceRect = CGRect(
+                x: presenter.view.bounds.midX,
+                y: presenter.view.bounds.maxY,
+                width: 1,
+                height: 1
+            )
+            popover.permittedArrowDirections = []
+        }
+        avatarSourceChoiceAlertController = alert
+        presenter.present(alert, animated: true)
+    }
+
+    private func retryAvatarSourceChoicePresentation(requestID: String,
+                                                     remainingAttempts: Int) {
+        guard remainingAttempts > 0 else {
+            cancelAvatarSourceChoice()
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            self?.presentAvatarSourceChoiceIfPossible(
+                requestID: requestID,
+                remainingAttempts: remainingAttempts - 1
+            )
         }
     }
 
@@ -755,7 +836,7 @@ final class ExampleChatNativeBoundaryService: ObservableObject {
         urlActionAlertController = nil
         UIPasteboard.general.string = action.address
         action.completion(.success(.toast(ChatToastState(
-            message: NECommonUIKitSwiftUIBundle.localized("copy_success", fallback: "Copied!"),
+            message: NEBaseUIKitSwiftUIBundle.localized("copy_success", fallback: "Copied!"),
             style: .success
         ))))
     }
@@ -808,8 +889,8 @@ final class ExampleChatNativeBoundaryService: ObservableObject {
         )
         alert.addAction(UIAlertAction(
             title: action.kind == .mail
-                ? NECommonUIKitSwiftUIBundle.localized("detect_mailto_send", fallback: "Send via default email account")
-                : NECommonUIKitSwiftUIBundle.localized("detect_tel_call", fallback: "Call"),
+                ? NEBaseUIKitSwiftUIBundle.localized("detect_mailto_send", fallback: "Send via default email account")
+                : NEBaseUIKitSwiftUIBundle.localized("detect_tel_call", fallback: "Call"),
             style: .default
         ) { [weak self] _ in
             self?.confirmURLAction(action)
@@ -821,7 +902,7 @@ final class ExampleChatNativeBoundaryService: ObservableObject {
             self?.copyURLAction(action)
         })
         alert.addAction(UIAlertAction(
-            title: NECommonUIKitSwiftUIBundle.localized("cancel", fallback: "Cancel"),
+            title: NEBaseUIKitSwiftUIBundle.localized("cancel", fallback: "Cancel"),
             style: .cancel
         ) { [weak self] _ in
             self?.cancelURLAction(action)
@@ -864,13 +945,13 @@ final class ExampleChatNativeBoundaryService: ObservableObject {
     private func urlActionDialogTitle(for action: ExampleURLAction) -> String {
         switch action.kind {
         case .mail:
-            let format = NECommonUIKitSwiftUIBundle.localized(
+            let format = NEBaseUIKitSwiftUIBundle.localized(
                 "detect_mailto_title",
                 fallback: "Send message to\"%@\""
             )
             return String(format: format, action.address)
         case .phone:
-            let format = NECommonUIKitSwiftUIBundle.localized(
+            let format = NEBaseUIKitSwiftUIBundle.localized(
                 "detect_tel_title",
                 fallback: "\"%@\" may be a phone number, You can:"
             )
@@ -883,11 +964,11 @@ final class ExampleChatNativeBoundaryService: ObservableObject {
     private func urlActionCopyTitle(for action: ExampleURLAction) -> String {
         switch action.kind {
         case .mail:
-            return NECommonUIKitSwiftUIBundle.localized("detect_mailto_copy", fallback: "Copy Email")
+            return NEBaseUIKitSwiftUIBundle.localized("detect_mailto_copy", fallback: "Copy Email")
         case .phone:
-            return NECommonUIKitSwiftUIBundle.localized("detect_tel_copy", fallback: "Copy Number")
+            return NEBaseUIKitSwiftUIBundle.localized("detect_tel_copy", fallback: "Copy Number")
         default:
-            return NECommonUIKitSwiftUIBundle.localized("copy", fallback: "Copy")
+            return NEBaseUIKitSwiftUIBundle.localized("copy", fallback: "Copy")
         }
     }
 
@@ -1214,12 +1295,170 @@ private struct ExampleZLPhotoPickerView: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: UIViewController, context: Context) {}
 }
 
+private struct ExampleSystemAvatarPickerView: UIViewControllerRepresentable {
+    var onCancel: () -> Void
+    var onSelect: (UIImage) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onCancel: onCancel, onSelect: onSelect)
+    }
+
+    func makeUIViewController(context: Context) -> UIImagePickerController {
+        let picker = UIImagePickerController()
+        picker.sourceType = .photoLibrary
+        picker.allowsEditing = true
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIImagePickerController, context: Context) {}
+
+    final class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+        private let onCancel: () -> Void
+        private let onSelect: (UIImage) -> Void
+
+        init(onCancel: @escaping () -> Void,
+             onSelect: @escaping (UIImage) -> Void) {
+            self.onCancel = onCancel
+            self.onSelect = onSelect
+        }
+
+        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+            onCancel()
+        }
+
+        func imagePickerController(_ picker: UIImagePickerController,
+                                   didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+            guard let image = (info[.editedImage] ?? info[.originalImage]) as? UIImage else {
+                onCancel()
+                return
+            }
+            onSelect(image)
+        }
+    }
+}
+
+enum ExampleChatSourceChoiceKind: Equatable {
+    case camera, file, call
+}
+
+@MainActor
+extension ExampleChatNativeBoundaryService {
+    var activeSourceChoiceKind: ExampleChatSourceChoiceKind? {
+        if pendingCameraSourceChoice != nil { return .camera }
+        if pendingFileSourceChoice != nil { return .file }
+        if pendingCallSourceChoice != nil { return .call }
+        return nil
+    }
+
+    func sourceChoiceActions(_ kind: ExampleChatSourceChoiceKind) -> [NECommonDialogAction] {
+        switch kind {
+        case .camera:
+            return [
+                .init(id: "camera.photo",
+                      title: NEBaseUIKitSwiftUIBundle.localized("take_picture", fallback: "Photo")),
+                .init(id: "camera.video",
+                      title: NEBaseUIKitSwiftUIBundle.localized("camera", fallback: "Video")),
+                .init(id: "cancel", title: NEBaseUIKitSwiftUIBundle.localized("cancel", fallback: "Cancel"), role: .cancel),
+            ]
+        case .file:
+            return [
+                .init(id: "file.icloud",
+                      title: NEBaseUIKitSwiftUIBundle.localized("select_from_icloud", fallback: "iCloud")),
+                .init(id: "file.album",
+                      title: NEBaseUIKitSwiftUIBundle.localized("select_from_album", fallback: "Album")),
+                .init(id: "cancel", title: NEBaseUIKitSwiftUIBundle.localized("cancel", fallback: "Cancel"), role: .cancel),
+            ]
+        case .call:
+            return [
+                .init(id: "call.video",
+                      title: NEChatUIKitSwiftUIBundle.localized("video_call", value: "Video Call")),
+                .init(id: "call.audio",
+                      title: NEChatUIKitSwiftUIBundle.localized("audio_call", value: "Voice Call")),
+                .init(id: "cancel", title: NEBaseUIKitSwiftUIBundle.localized("cancel", fallback: "Cancel"), role: .cancel),
+            ]
+        }
+    }
+
+    func selectSourceChoice(_ id: String) {
+        switch id {
+        case "camera.photo": selectCameraSource(.photo)
+        case "camera.video": selectCameraSource(.video)
+        case "file.icloud": selectFileSource(.iCloud)
+        case "file.album": selectFileSource(.album)
+        case "call.video": selectCallSource(2)
+        case "call.audio": selectCallSource(1)
+        default: cancelSourceChoices()
+        }
+    }
+
+    func cancelSourceChoices() {
+        if pendingCameraSourceChoice != nil { cancelCameraSourceChoice() }
+        if pendingFileSourceChoice != nil { cancelFileSourceChoice() }
+        if pendingCallSourceChoice != nil { cancelCallSourceChoice() }
+    }
+}
+
+/// 来源选择（拍照/摄像、iCloud/相册、语音/视频通话）在 **触发页所在列** 内呈现：
+/// 与 Swift 的 `showBottomSheetInDetailColumn`（嵌入当前列）一致，折叠屏分栏时
+/// 不会横跨会话列表，Fun 面板宽度=当前聊天列宽度。
+struct ExampleChatSourceChoicePresenter: ViewModifier {
+    @ObservedObject var service: ExampleChatNativeBoundaryService
+    @State private var presentedKind: ExampleChatSourceChoiceKind?
+
+    func body(content: Content) -> some View {
+        content
+            .overlay {
+                if let kind = presentedKind {
+                    ChatActionSheetView(
+                        actions: service.sourceChoiceActions(kind),
+                        token: ChatSwiftUIConfigCenter.shared.current().themeToken,
+                        onSelect: { action in
+                            presentedKind = nil
+                            service.selectSourceChoice(action.id)
+                        },
+                        onCancel: {
+                            presentedKind = nil
+                            service.cancelSourceChoices()
+                        }
+                    )
+                }
+            }
+            .onChange(of: service.activeSourceChoiceKind) { kind in
+                guard let kind else {
+                    presentedKind = nil
+                    return
+                }
+                present(kind)
+            }
+            .onAppear {
+                if let kind = service.activeSourceChoiceKind { present(kind) }
+            }
+    }
+
+    private func present(_ kind: ExampleChatSourceChoiceKind) {
+        let theme = ChatSwiftUIConfigCenter.shared.current().themeToken
+        let actions = service.sourceChoiceActions(kind)
+        if theme.styleMode == .normal {
+            ChatSystemActionSheet.present(
+                actions: actions,
+                onSelect: { service.selectSourceChoice($0.id) },
+                onCancel: { service.cancelSourceChoices() }
+            )
+            presentedKind = nil
+        } else {
+            presentedKind = kind
+        }
+    }
+}
+
 struct ExampleChatMediaPickerModifier: ViewModifier {
     @ObservedObject var service: ExampleChatNativeBoundaryService
 
     @State private var activeFileRequest: ExampleChatFilePickerRequest?
     @State private var activePhotoRequest: ExampleChatMediaPickerRequest?
     @State private var activeAvatarRequest: ExampleChatAvatarSelectionRequest?
+    @State private var activeSystemAvatarPickerRequest: ExampleChatAvatarSelectionRequest?
     @State private var activeTeamAvatarRequest: ExampleTeamAvatarSelectionRequest?
     @State private var activeZLPhotoPickerPresentation: ExampleZLPhotoPickerPresentation?
     @State private var isResolvingPhotoSelection = false
@@ -1232,71 +1471,25 @@ struct ExampleChatMediaPickerModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
             .fullScreenCover(
+                item: $activeSystemAvatarPickerRequest,
+                onDismiss: handleSystemAvatarPickerDismiss
+            ) { request in
+                ExampleSystemAvatarPickerView(
+                    onCancel: {
+                        cancelSystemAvatarPicker(request)
+                    },
+                    onSelect: { image in
+                        selectSystemAvatar(image, for: request)
+                    }
+                )
+                .ignoresSafeArea()
+            }
+            .fullScreenCover(
                 item: $activeZLPhotoPickerPresentation,
                 onDismiss: handleZLPhotoPickerDismiss
             ) { presentation in
                 ExampleZLPhotoPickerView(picker: presentation.picker)
                     .ignoresSafeArea()
-            }
-            .confirmationDialog(
-                "",
-                isPresented: cameraSourceChoiceBinding,
-                titleVisibility: .hidden
-            ) {
-                Button(NECommonUIKitSwiftUIBundle.localized("take_picture", fallback: "Photo")) {
-                    service.selectCameraSource(.photo)
-                }
-                Button(NECommonUIKitSwiftUIBundle.localized("camera", fallback: "Video")) {
-                    service.selectCameraSource(.video)
-                }
-                Button(NECommonUIKitSwiftUIBundle.localized("cancel", fallback: "Cancel"), role: .cancel) {
-                    service.cancelCameraSourceChoice()
-                }
-            }
-            .confirmationDialog(
-                "",
-                isPresented: fileSourceChoiceBinding,
-                titleVisibility: .hidden
-            ) {
-                Button(NECommonUIKitSwiftUIBundle.localized("select_from_icloud", fallback: "iCloud")) {
-                    service.selectFileSource(.iCloud)
-                }
-                Button(NECommonUIKitSwiftUIBundle.localized("select_from_album", fallback: "Album")) {
-                    service.selectFileSource(.album)
-                }
-                Button(NECommonUIKitSwiftUIBundle.localized("cancel", fallback: "Cancel"), role: .cancel) {
-                    service.cancelFileSourceChoice()
-                }
-            }
-            .confirmationDialog(
-                "",
-                isPresented: avatarSourceChoiceBinding,
-                titleVisibility: .hidden
-            ) {
-                Button(NECommonUIKitSwiftUIBundle.localized("take_picture", fallback: "Photo")) {
-                    service.selectAvatarSource(.camera)
-                }
-                Button(NECommonUIKitSwiftUIBundle.localized("select_from_album", fallback: "Album")) {
-                    service.selectAvatarSource(.album)
-                }
-                Button(NECommonUIKitSwiftUIBundle.localized("cancel", fallback: "Cancel"), role: .cancel) {
-                    service.cancelAvatarSourceChoice()
-                }
-            }
-            .confirmationDialog(
-                "",
-                isPresented: callSourceChoiceBinding,
-                titleVisibility: .hidden
-            ) {
-                Button(NEChatUIKitSwiftUIBundle.localized("video_call", value: "Video Call")) {
-                    service.selectCallSource(2)
-                }
-                Button(NEChatUIKitSwiftUIBundle.localized("audio_call", value: "Voice Call")) {
-                    service.selectCallSource(1)
-                }
-                Button(NECommonUIKitSwiftUIBundle.localized("cancel", fallback: "Cancel"), role: .cancel) {
-                    service.cancelCallSourceChoice()
-                }
             }
             .onChange(of: service.pendingFileImporter) { request in
                 activeFileRequest = request
@@ -1333,6 +1526,7 @@ struct ExampleChatMediaPickerModifier: ViewModifier {
             .onChange(of: service.pendingAvatarPicker) { request in
                 guard let request else {
                     activeAvatarRequest = nil
+                    activeSystemAvatarPickerRequest = nil
                     return
                 }
                 prepareAvatarPicker(for: request)
@@ -1346,49 +1540,8 @@ struct ExampleChatMediaPickerModifier: ViewModifier {
             }
     }
 
-    private var cameraSourceChoiceBinding: Binding<Bool> {
-        Binding(
-            get: { service.pendingCameraSourceChoice != nil },
-            set: { isPresented in
-                if !isPresented {
-                    service.cancelCameraSourceChoice()
-                }
-            }
-        )
-    }
 
-    private var fileSourceChoiceBinding: Binding<Bool> {
-        Binding(
-            get: { service.pendingFileSourceChoice != nil },
-            set: { isPresented in
-                if !isPresented {
-                    service.cancelFileSourceChoice()
-                }
-            }
-        )
-    }
 
-    private var avatarSourceChoiceBinding: Binding<Bool> {
-        Binding(
-            get: { service.pendingAvatarSourceChoice != nil },
-            set: { isPresented in
-                if !isPresented {
-                    service.cancelAvatarSourceChoice()
-                }
-            }
-        )
-    }
-
-    private var callSourceChoiceBinding: Binding<Bool> {
-        Binding(
-            get: { service.pendingCallSourceChoice != nil },
-            set: { isPresented in
-                if !isPresented {
-                    service.cancelCallSourceChoice()
-                }
-            }
-        )
-    }
 
     private var fileImporterBinding: Binding<Bool> {
         Binding(
@@ -1578,12 +1731,64 @@ struct ExampleChatMediaPickerModifier: ViewModifier {
             }
             if granted {
                 activeAvatarRequest = request
-                presentZLAvatarPicker(for: request)
+                switch request.request.source {
+                case .aiRobotCreate, .aiRobotEdit:
+                    activeSystemAvatarPickerRequest = request
+                case .profileEdit:
+                    presentZLAvatarPicker(for: request)
+                @unknown default:
+                    activeSystemAvatarPickerRequest = request
+                }
             } else {
                 activeAvatarRequest = nil
                 service.completeAvatarSelection(request, result: .failure(ExampleChatNativeBoundaryError.photoPermissionDenied))
             }
         }
+    }
+
+    private func cancelSystemAvatarPicker(_ request: ExampleChatAvatarSelectionRequest) {
+        guard activeSystemAvatarPickerRequest == request else {
+            return
+        }
+        activeSystemAvatarPickerRequest = nil
+        activeAvatarRequest = nil
+        service.completeAvatarSelection(request, result: .success(nil))
+    }
+
+    private func selectSystemAvatar(_ image: UIImage,
+                                    for request: ExampleChatAvatarSelectionRequest) {
+        guard activeSystemAvatarPickerRequest == request else {
+            return
+        }
+        isResolvingAvatarSelection = true
+        activeSystemAvatarPickerRequest = nil
+        Task {
+            let result = await ExampleChatPayloadBuilder.uploadedAvatarURL(
+                from: image,
+                compressionQuality: ExampleChatPayloadBuilder.avatarCompressionQuality(
+                    for: request.request.source
+                )
+            )
+            await MainActor.run {
+                guard activeAvatarRequest == request else {
+                    return
+                }
+                isResolvingAvatarSelection = false
+                activeAvatarRequest = nil
+                service.completeAvatarSelection(request, result: result)
+            }
+        }
+    }
+
+    private func handleSystemAvatarPickerDismiss() {
+        guard let request = activeAvatarRequest,
+              service.pendingAvatarPicker == request,
+              !isResolvingAvatarSelection,
+              activeSystemAvatarPickerRequest == nil else {
+            return
+        }
+        activeAvatarRequest = nil
+        service.completeAvatarSelection(request, result: .success(nil))
     }
 
     private func prepareTeamAvatarPicker(for request: ExampleTeamAvatarSelectionRequest) {
@@ -1987,21 +2192,31 @@ private final class ExampleChatLocationPickerModel: NSObject, ObservableObject, 
         }
     }
 
-    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-        start()
+    nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        Task { @MainActor [weak self] in
+            self?.start()
+        }
     }
 
-    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        guard let location = locations.last else { return }
-        currentCoordinate = location.coordinate
+    nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        guard let coordinate = locations.last?.coordinate else { return }
+        Task { @MainActor [weak self] in
+            self?.handleUpdatedLocation(coordinate)
+        }
+    }
+
+    private func handleUpdatedLocation(_ coordinate: CLLocationCoordinate2D) {
+        currentCoordinate = coordinate
         authorizationDenied = false
-        focus(on: location.coordinate)
-        resolveAndLoadNearby(location.coordinate)
+        focus(on: coordinate)
+        resolveAndLoadNearby(coordinate)
     }
 
-    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
-        if manager.authorizationStatus == .denied || manager.authorizationStatus == .restricted {
-            authorizationDenied = true
+    nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        let status = manager.authorizationStatus
+        guard status == .denied || status == .restricted else { return }
+        Task { @MainActor [weak self] in
+            self?.authorizationDenied = true
         }
     }
 
@@ -2019,7 +2234,7 @@ private final class ExampleChatLocationPickerModel: NSObject, ObservableObject, 
         regionTask?.cancel()
         regionTask = Task { [weak self] in
             guard let self else { return }
-            await self.resolveAndLoadNearby(settledRegion.center)
+            self.resolveAndLoadNearby(settledRegion.center)
         }
     }
 
@@ -2412,7 +2627,7 @@ private struct ExampleCapturedVideoPreview: View {
         }
         isPlayerReadyForDisplay = false
         playbackEndObserver = NotificationCenter.default.addObserver(
-            forName: AVPlayerItem.didPlayToEndTimeNotification,
+            forName: Notification.Name.AVPlayerItemDidPlayToEndTime,
             object: player.currentItem,
             queue: .main
         ) { [weak player] _ in
@@ -2547,35 +2762,72 @@ struct ExampleChatFilePreviewModifier: ViewModifier {
 struct ExampleChatURLActionModifier: ViewModifier {
     @ObservedObject var service: ExampleChatNativeBoundaryService
     var isEnabled = true
+    @State private var urlActionDialog: NECommonDialogState?
 
     func body(content: Content) -> some View {
         content
-            .confirmationDialog(
-                urlActionDialogTitle,
-                isPresented: Binding(
-                    get: { isEnabled && service.pendingURLAction != nil },
-                    set: { presented in
-                        if !presented, let action = service.pendingURLAction {
-                            service.cancelURLAction(action)
-                        }
-                    }
-                ),
-                titleVisibility: .visible
-            ) {
-                if let action = service.pendingURLAction {
-                    Button(action.kind == .mail
-                           ? NECommonUIKitSwiftUIBundle.localized("detect_mailto_send", fallback: "Send via default email account")
-                           : NECommonUIKitSwiftUIBundle.localized("detect_tel_call", fallback: "Call")) {
-                        service.confirmURLAction(action)
-                    }
-                    Button(urlActionCopyTitle(for: action)) {
-                        service.copyURLAction(action)
-                    }
-                    Button(NECommonUIKitSwiftUIBundle.localized("cancel", fallback: "Cancel"), role: .cancel) {
-                        service.cancelURLAction(action)
-                    }
+            .overlay {
+                if let dialog = urlActionDialog {
+                    ChatActionSheetView(
+                        actions: dialog.actions,
+                        token: ChatSwiftUIConfigCenter.shared.current().themeToken,
+                        onSelect: handleURLAction,
+                        onCancel: { dismissURLAction() }
+                    )
                 }
             }
+            .onChange(of: service.pendingURLAction?.id) { _ in
+                presentURLAction()
+            }
+    }
+
+    private func presentURLAction() {
+        guard isEnabled, let action = service.pendingURLAction else {
+            urlActionDialog = nil
+            return
+        }
+        let actions: [NECommonDialogAction] = [
+            .init(id: "confirm",
+                  title: action.kind == .mail
+                    ? NEBaseUIKitSwiftUIBundle.localized("detect_mailto_send", fallback: "Send via default email account")
+                    : NEBaseUIKitSwiftUIBundle.localized("detect_tel_call", fallback: "Call")),
+            .init(id: "copy", title: urlActionCopyTitle(for: action)),
+            .init(id: "cancel", title: NEBaseUIKitSwiftUIBundle.localized("cancel", fallback: "Cancel"), role: .cancel),
+        ]
+        if ChatSwiftUIConfigCenter.shared.current().themeToken.styleMode == .normal {
+            ChatSystemActionSheet.present(
+                actions: actions,
+                onSelect: { item in handleURLAction(item) },
+                onCancel: { dismissURLAction() }
+            )
+        } else {
+            urlActionDialog = NECommonDialogState(
+                id: "urlActionChoice",
+                title: urlActionDialogTitle,
+                presentationStyle: .actionSheet,
+                actions: actions
+            )
+        }
+    }
+
+    private func handleURLAction(_ item: NECommonDialogAction) {
+        urlActionDialog = nil
+        guard let action = service.pendingURLAction else { return }
+        switch item.id {
+        case "confirm":
+            service.confirmURLAction(action)
+        case "copy":
+            service.copyURLAction(action)
+        default:
+            service.cancelURLAction(action)
+        }
+    }
+
+    private func dismissURLAction() {
+        urlActionDialog = nil
+        if let action = service.pendingURLAction {
+            service.cancelURLAction(action)
+        }
     }
 
     private var urlActionDialogTitle: String {
@@ -2584,10 +2836,10 @@ struct ExampleChatURLActionModifier: ViewModifier {
         }
         switch action.kind {
         case .mail:
-            let format = NECommonUIKitSwiftUIBundle.localized("detect_mailto_title", fallback: "Send message to\"%@\"")
+            let format = NEBaseUIKitSwiftUIBundle.localized("detect_mailto_title", fallback: "Send message to\"%@\"")
             return String(format: format, action.address)
         case .phone:
-            let format = NECommonUIKitSwiftUIBundle.localized("detect_tel_title", fallback: "\"%@\" may be a phone number, You can:")
+            let format = NEBaseUIKitSwiftUIBundle.localized("detect_tel_title", fallback: "\"%@\" may be a phone number, You can:")
             return String(format: format, action.address)
         default:
             return action.address
@@ -2597,11 +2849,11 @@ struct ExampleChatURLActionModifier: ViewModifier {
     private func urlActionCopyTitle(for action: ExampleURLAction) -> String {
         switch action.kind {
         case .mail:
-            return NECommonUIKitSwiftUIBundle.localized("detect_mailto_copy", fallback: "Copy Email")
+            return NEBaseUIKitSwiftUIBundle.localized("detect_mailto_copy", fallback: "Copy Email")
         case .phone:
-            return NECommonUIKitSwiftUIBundle.localized("detect_tel_copy", fallback: "Copy Number")
+            return NEBaseUIKitSwiftUIBundle.localized("detect_tel_copy", fallback: "Copy Number")
         default:
-            return NECommonUIKitSwiftUIBundle.localized("copy", fallback: "Copy")
+            return NEBaseUIKitSwiftUIBundle.localized("copy", fallback: "Copy")
         }
     }
 }
@@ -2889,13 +3141,13 @@ enum ExampleChatPayloadBuilder {
             let videoCount = results.filter { $0.asset.mediaType == .video }.count
             if imageCount > chatImageCountLimit {
                 return .failure(ExampleChatNativeBoundaryError.userVisibleMessage(String(
-                    format: NECommonUIKitSwiftUIBundle.localized("image_count_over_limit", fallback: "image more than %d limit"),
+                    format: NEBaseUIKitSwiftUIBundle.localized("image_count_over_limit", fallback: "image more than %d limit"),
                     chatImageCountLimit
                 )))
             }
             if videoCount > chatVideoCountLimit {
                 return .failure(ExampleChatNativeBoundaryError.userVisibleMessage(String(
-                    format: NECommonUIKitSwiftUIBundle.localized("video_count_over_limit", fallback: "video more than %d limit"),
+                    format: NEBaseUIKitSwiftUIBundle.localized("video_count_over_limit", fallback: "video more than %d limit"),
                     chatVideoCountLimit
                 )))
             }
@@ -3330,7 +3582,9 @@ private final class ExampleChatCameraPreviewUIView: UIView {
     }
 }
 
-private final class ExampleChatCameraCaptureController: NSObject, ObservableObject {
+// AVCaptureSession state is serialized on sessionQueue; published UI state is
+// dispatched back to the main queue before mutation.
+private final class ExampleChatCameraCaptureController: NSObject, ObservableObject, @unchecked Sendable {
     @Published private(set) var pendingCapture: ChatOutgoingMessagePayload?
     @Published private(set) var pendingVideoPreviewImage: UIImage?
     @Published var isReady = false
@@ -3393,15 +3647,16 @@ private final class ExampleChatCameraCaptureController: NSObject, ObservableObje
         elapsedText = "0:00"
         isPreparingCapture = false
         isReady = false
-        sessionQueue.async { [weak self] in
-            guard let self else { return }
-            if self.captureSession.isRunning {
-                self.captureSession.stopRunning()
+        let session = captureSession
+        sessionQueue.async { [weak self, session] in
+            if session.isRunning {
+                session.stopRunning()
             }
-            guard !self.didComplete else { return }
-            self.captureSession.startRunning()
+            session.startRunning()
             DispatchQueue.main.async {
-                guard self.pendingCapture == nil, !self.didComplete else {
+                guard let self,
+                      self.pendingCapture == nil,
+                      !self.didComplete else {
                     return
                 }
                 self.isReady = true
@@ -3936,7 +4191,7 @@ private final class ExampleChatAudioRecorder: NSObject, AVAudioRecorderDelegate 
     {
         self.progress = progress
         AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
-            Task { @MainActor in
+            DispatchQueue.main.async { [weak self] in
                 guard granted else {
                     self?.resetRecorderState(removeFile: true)
                     completion(.failure(ExampleChatNativeBoundaryError.audioPermissionDenied))
@@ -4035,9 +4290,7 @@ private final class ExampleChatAudioRecorder: NSObject, AVAudioRecorderDelegate 
     private func startTimer() {
         stopTimer()
         timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.emitProgress()
-            }
+            self?.emitProgress()
         }
     }
 

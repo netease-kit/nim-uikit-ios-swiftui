@@ -4,15 +4,18 @@
 
 import NEChatKit
 import NEChatUIKitSwiftUI
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import NEConversationUIKitSwiftUI
 import NIMSDK
 import SwiftUI
 
+extension Notification.Name {
+    /// 「我」根页与个人信息页共用：右侧保存成功后，左侧常驻列表按最新用户资料刷新。
+    static let demoMineUserProfileDidChange = Notification.Name("demo.mine.userProfile.didChange")
+}
+
 /// Root view for the Mine tab. Mirrors IMUIKitExample MeViewController layout.
 struct MineTabRootView: View {
-    @EnvironmentObject private var environment: AppEnvironment
-    @State private var user: NEUserWithFriend?
     @State private var legacyRoutePath = [LegacyRoute]()
     private let isActive: Bool
     private let sessionOwnerID: UUID?
@@ -21,6 +24,36 @@ struct MineTabRootView: View {
         self.isActive = isActive
         self.sessionOwnerID = sessionOwnerID
     }
+
+    var body: some View {
+        NavigationStack(path: $legacyRoutePath) {
+            LegacyRouteHostView(routePath: $legacyRoutePath, isActive: isActive) {
+                ChatRouteHostView(
+                    tab: .mine,
+                    isActive: isActive,
+                    sessionOwnerID: sessionOwnerID,
+                    onOpenChatRoute: {
+                        if !legacyRoutePath.isEmpty {
+                            legacyRoutePath.removeAll()
+                        }
+                    }
+                ) {
+                    DemoMineRootContent()
+                }
+            }
+        }
+    }
+}
+
+/// The original Mine data state and renderer, independent of route hosts.
+struct DemoMineRootContent: View {
+    @EnvironmentObject private var environment: AppEnvironment
+    @State private var user: NEUserWithFriend?
+    private let presentation: DemoMinePresentationActions?
+
+    init() { presentation = nil }
+
+    init(presentation: DemoMinePresentationActions) { self.presentation = presentation }
 
     private var accountId: String {
         environment.currentAccount ?? IMKitClient.instance.account()
@@ -39,62 +72,62 @@ struct MineTabRootView: View {
     }
 
     var body: some View {
-        NavigationStack(path: $legacyRoutePath) {
-            LegacyRouteHostView(routePath: $legacyRoutePath, isActive: isActive) {
-                ChatRouteHostView(
-                    tab: .mine,
-                    isActive: isActive,
-                    sessionOwnerID: sessionOwnerID,
-                    onOpenChatRoute: {
-                        if !legacyRoutePath.isEmpty {
-                            legacyRoutePath.removeAll()
-                        }
-                    }
-                ) {
-                    VStack(spacing: 0) {
-                        NavigationLink(destination: MineView().demoHidesTabBar()) {
-                            header
-                        }
-                        .buttonStyle(.plain)
+        VStack(spacing: 0) {
+            mineEntry(action: presentation?.openProfile,
+                      destination: { MineView().demoHidesTabBar().neAdaptivePageLifecycleScope(nil) }) {
+                header
+            }
 
-                        Color.clear
-                            .frame(height: 6)
+            Color.clear
+                .frame(height: 6)
 
-                        mineHomeList
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                    .background(DemoSettingStyle.pageBackground(environment.themeMode).ignoresSafeArea())
-                    .toolbar(.hidden, for: .navigationBar)
-                    .id(environment.languageRevision)
-                    .onAppear(perform: loadUser)
-                } // ChatRouteHostView
-            } // LegacyRouteHostView
-        } // NavigationStack
+            mineHomeList
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(DemoSettingStyle.pageBackground(environment.themeMode).ignoresSafeArea())
+        .toolbar(.hidden, for: .navigationBar)
+        .id(environment.languageRevision)
+        .neAdaptivePageLifecycle(onAppear: loadUser, onDisappear: {})
+        .onReceive(NotificationCenter.default.publisher(for: .demoMineUserProfileDidChange)) { note in
+            guard let updated = note.object as? NEUserWithFriend else { return }
+            user = updated
+        }
     }
 
     private var mineHomeList: some View {
         VStack(spacing: 0) {
-            NavigationLink(destination: DemoSettingsView().demoHidesTabBar()) {
+            mineEntry(action: presentation?.openSettings,
+                      destination: { DemoSettingsView().demoHidesTabBar().neAdaptivePageLifecycleScope(nil) }) {
                 MineHomeRow(title: localizable("setting"), iconName: "mine_setting")
             }
-            .buttonStyle(.plain)
 
             if IMKitConfigCenter.shared.enableCollectionMessage {
-                NavigationLink(destination: MineCollectionMessagesView().demoHidesTabBar()) {
+                mineEntry(action: presentation?.openCollection,
+                          destination: { MineCollectionMessagesView().demoHidesTabBar().neAdaptivePageLifecycleScope(nil) }) {
                     MineHomeRow(title: localizable("mine_collection"), iconName: "mine_collection")
                 }
-                .buttonStyle(.plain)
             }
 
-            NavigationLink(destination: AboutYunxinView().demoHidesTabBar()) {
+            mineEntry(action: presentation?.openAbout,
+                      destination: { AboutYunxinView().demoHidesTabBar().neAdaptivePageLifecycleScope(nil) }) {
                 MineHomeRow(title: localizable("about_yunxin"), iconName: "about_yunxin")
             }
-            .buttonStyle(.plain)
 
             Spacer(minLength: 0)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(environment.themeMode == .normal ? Color.white : Color.clear)
+    }
+
+    @ViewBuilder
+    private func mineEntry<Destination: View, Label: View>(action: (() -> Void)?,
+                                                          @ViewBuilder destination: () -> Destination,
+                                                          @ViewBuilder label: () -> Label) -> some View {
+        if let action {
+            Button(action: action, label: label).buttonStyle(.plain)
+        } else {
+            NavigationLink(destination: destination(), label: label).buttonStyle(.plain)
+        }
     }
 
     private var header: some View {
@@ -130,6 +163,20 @@ struct MineTabRootView: View {
                     NEFriendUserCache.shared.updateFriendInfo(loaded.user)
                 }
             }
+        }
+    }
+}
+
+/// Uses the existing pages and their existing data owners in one utility slot.
+struct DemoMineDestinationContent: View {
+    let destination: DemoMineDestination
+
+    @ViewBuilder var body: some View {
+        switch destination {
+        case .profile: MineView()
+        case .settings: DemoSettingsView()
+        case .collection: MineCollectionMessagesView()
+        case .about: AboutYunxinView()
         }
     }
 }
@@ -170,8 +217,41 @@ private struct MineHomeRow: View {
 
 private struct MineCollectionMessagesView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.neCommonLocalBackAction) private var localBackAction
+    @Environment(\.neAdaptiveNavigationContext) private var navigationContext
+    @Environment(\.neAdaptivePageLifecycleScope) private var flowScope
+    @Environment(\.neAdaptiveColumnOverlayCenter) private var columnOverlayCenter
     @EnvironmentObject private var environment: AppEnvironment
-    @StateObject private var interactionViewModel = MineCollectionInteractionViewModel()
+    // 收藏页在「我」分区，聊天里的 forwardSelectionHandler 路由不会在这里呈现；
+    // 必须走本地 forwardSelection + sheet，否则点「转发」没有任何弹窗。
+    @StateObject private var interactionViewModel = MineCollectionInteractionViewModel(usesForwardSelectionHandler: false)
+
+    /// 自适应列内：收藏的文本预览与标记列表一致，走列内覆盖页。
+    private var adaptiveTextPreview: ChatTextPreviewState? {
+        guard columnOverlayCenter != nil,
+              case let .text(preview)? = interactionViewModel.presentedPreview else { return nil }
+        return preview
+    }
+
+    private var textPreviewColumnBinding: Binding<Bool> {
+        Binding(
+            get: { adaptiveTextPreview != nil },
+            set: { presented in
+                if !presented { interactionViewModel.presentedPreview = nil }
+            }
+        )
+    }
+
+    private var fullScreenPreviewBinding: Binding<CollectionPresentedPreview?> {
+        Binding(
+            get: {
+                guard let preview = interactionViewModel.presentedPreview else { return nil }
+                if case .text = preview, columnOverlayCenter != nil { return nil }
+                return preview
+            },
+            set: { interactionViewModel.presentedPreview = $0 }
+        )
+    }
 
     var body: some View {
         let token: ChatThemeToken = environment.themeMode == .fun ? .fun : .normal
@@ -198,6 +278,7 @@ private struct MineCollectionMessagesView: View {
             onOpenURL: { url, displayText, source, row in
                 interactionViewModel.openURL(url, displayText: displayText, source: source, row: row)
             },
+            onBack: localBackAction,
             canCopy: { row in
                 MineCollectionInteractionViewModel.canCopy(row)
             },
@@ -208,22 +289,56 @@ private struct MineCollectionMessagesView: View {
             onStopAudioPlayback: interactionViewModel.stopAudioPlayback
         )
         .demoHidesTabBar()
+        .neAdaptiveNavigationPage(activeNavigationContext)
         .exampleCompatibleNavigationDestination(item: $interactionViewModel.route) { route in
             mineCollectionRouteDestination(route: route, token: token)
+                .neAdaptiveNavigationPage(childNavigationContext)
+                .environment(\.neCommonLocalBackAction, nil)
         }
         .exampleCompatibleNavigationDestination(item: $interactionViewModel.webRoute) { route in
             DemoWebPageView(title: route.title, url: route.url)
+                .neAdaptiveNavigationPage(childNavigationContext)
+                .environment(\.neCommonLocalBackAction, nil)
                 .demoHidesTabBar()
         }
-        .fullScreenCover(item: $interactionViewModel.presentedPreview) { preview in
-            mineCollectionPresentedPreview(preview, token: token)
+        .neAdaptiveColumnOverlay(
+            isPresented: textPreviewColumnBinding,
+            detent: .fill,
+            dimOpacity: 0,
+            dismissOnDimTap: false
+        ) {
+            let token: ChatThemeToken = environment.themeMode == .fun ? .fun : .normal
+            if let preview = adaptiveTextPreview {
+                ChatTextPreviewView(preview: preview, token: token) { url, displayText, preview in
+                    interactionViewModel.openURL(url, displayText: displayText,
+                                                 source: .textPreview, preview: preview)
+                }
+                .environment(\.neChatChildRouteBackAction, {
+                    interactionViewModel.presentedPreview = nil
+                })
+                .id(preview.id)
+            }
         }
-        .sheet(item: $interactionViewModel.forwardSelection) { selection in
-            MineCollectionForwardSelectionView(
-                token: token,
-                request: selection.request,
-                onComplete: interactionViewModel.completeForwardSelection
-            )
+        .fullScreenCover(item: fullScreenPreviewBinding) { preview in
+            mineCollectionPresentedPreview(preview, token: token)
+                .neAdaptivePageLifecycleScope(nil)
+                .neAdaptiveNavigationPage(nil)
+                .environment(\.neCommonLocalBackAction, nil)
+                .neAdaptivePageSourceActions(nil)
+                .neChatOwnedPresentationActions(nil)
+        }
+        // 对齐 Swift：转发选择是整页推入（Swift 用 push），不是 sheet；
+        // push 后页内不再显示返回/多选，它们迁移到侧栏。
+        .navigationDestination(isPresented: forwardSelectionIsPresentedBinding) {
+            if let selection = interactionViewModel.forwardSelection {
+                MineCollectionForwardSelectionView(
+                    token: token,
+                    request: selection.request,
+                    onComplete: interactionViewModel.completeForwardSelection
+                )
+                .neAdaptiveNavigationPage(childNavigationContext)
+                .environment(\.neCommonLocalBackAction, { interactionViewModel.forwardSelection = nil })
+            }
         }
         .neCommonTransientOverlay(
             interactionViewModel.toast,
@@ -233,6 +348,27 @@ private struct MineCollectionMessagesView: View {
         ) { toast in
             ChatToastView(toast: toast, token: token)
         }
+    }
+
+    private var activeNavigationContext: NEAdaptiveNavigationContext? {
+        var context = navigationContext
+        context?.isPresented = (navigationContext?.isPresented ?? false) &&
+            interactionViewModel.route == nil && interactionViewModel.webRoute == nil
+        return context
+    }
+
+    private var forwardSelectionIsPresentedBinding: Binding<Bool> {
+        Binding(
+            get: { interactionViewModel.forwardSelection != nil },
+            set: { if !$0 { interactionViewModel.forwardSelection = nil } }
+        )
+    }
+
+    private var childNavigationContext: NEAdaptiveNavigationContext? {
+        var context = navigationContext
+        context?.depth += 1
+        if let flowScope { context?.isPresented = flowScope.isPresented }
+        return context
     }
 
     @ViewBuilder
@@ -326,6 +462,7 @@ private struct MineCollectionMessagesView: View {
         AnyView(
             DemoWebPageView(title: title, url: url)
                 .demoHidesTabBar()
+                .demoAdaptiveMineChildPage()
         )
     }
 }
@@ -403,9 +540,9 @@ enum CollectionPresentedPreview: Identifiable, Equatable {
 
     var id: String {
         switch self {
-        case .text(let p): "text:\(p.id)"
-        case .media(let p): "media:\(p.id)"
-        case .file(let p): "file:\(p.id)"
+        case .text(let p): return "text:\(p.id)"
+        case .media(let p): return "media:\(p.id)"
+        case .file(let p): return "file:\(p.id)"
         }
     }
 }
@@ -424,8 +561,6 @@ final class MineCollectionInteractionViewModel: ObservableObject {
     private let usesForwardSelectionHandler: Bool
     private var forwardToastPresenters: [String: (ChatToastState) -> Void] = [:]
     private var activeAudioPlaybackRequest: ChatAudioPlaybackRequest?
-    private static let defaultTeamConversationId = "338920520839424|2|338920520839424"
-    private static let defaultTeamId = "338920520839424"
 
     init(configProvider: @escaping () -> ChatSwiftUIConfig = { ChatSwiftUIConfigCenter.shared.current() },
          operationPerformer: ChatMessageOperationPerforming = NEChatKitMessageOperationPerformer(),
@@ -940,9 +1075,9 @@ final class MineCollectionInteractionViewModel: ObservableObject {
 
     private func utilityContext(for row: MessageRowState) -> ChatSessionContext {
         let conversationId = row.conversationId?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedConversationId = conversationId?.isEmpty == false ? conversationId ?? Self.defaultTeamConversationId : Self.defaultTeamConversationId
+        let resolvedConversationId = conversationId ?? ""
         let chatKind = Self.chatKind(for: resolvedConversationId)
-        let resolvedTeamIdForChat = Self.teamId(for: resolvedConversationId) ?? Self.defaultTeamId
+        let resolvedTeamIdForChat = Self.teamId(for: resolvedConversationId) ?? ""
         let targetId = Self.teamId(for: resolvedConversationId)
         var context = ChatSessionContext(
             kind: chatKind,

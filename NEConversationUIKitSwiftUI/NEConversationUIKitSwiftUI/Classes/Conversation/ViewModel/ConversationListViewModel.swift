@@ -6,7 +6,7 @@ import Combine
 import Foundation
 import NEChatKit
 import NEChatUIKitSwiftUI
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import NIMSDK
 
 @MainActor
@@ -33,6 +33,7 @@ public final class ConversationListViewModel: ObservableObject {
   private var shouldReloadAfterInitialSync = false
   private var pendingInitialCompletion: (() -> Void)?
   private var networkWasBroken = false
+  private var shouldRefreshAfterReconnect = false
   private var activeAccountId: String
   private let pageSize = 50
 
@@ -168,8 +169,17 @@ public final class ConversationListViewModel: ObservableObject {
   }
 
   public func toggleActionMenu() {
+    toggleActionMenu(presentationFallback: nil)
+  }
+
+  func toggleActionMenu(presentationFallback: ((ConversationAction) -> Void)?) {
+    toggleActionMenu(presentationFallback: presentationFallback, ownedOverride: nil)
+  }
+
+  func toggleActionMenu(presentationFallback: ((ConversationAction) -> Void)?,
+                        ownedOverride: ((ConversationAction) -> Void)?) {
     guard IMKitConfigCenter.shared.enableTeam else {
-      performAction(.addFriend)
+      performAction(.addFriend, presentationFallback: presentationFallback, ownedOverride: ownedOverride)
       return
     }
     state.isActionMenuPresented.toggle()
@@ -180,7 +190,19 @@ public final class ConversationListViewModel: ObservableObject {
   }
 
   public func performAction(_ action: ConversationAction) {
+    performAction(action, presentationFallback: nil)
+  }
+
+  func performAction(_ action: ConversationAction,
+                     presentationFallback: ((ConversationAction) -> Void)?) {
+    performAction(action, presentationFallback: presentationFallback, ownedOverride: nil)
+  }
+
+  func performAction(_ action: ConversationAction,
+                     presentationFallback: ((ConversationAction) -> Void)?,
+                     ownedOverride: ((ConversationAction) -> Void)?) {
     dismissActionMenu()
+    if let ownedOverride { ownedOverride(action); return }
     let currentConfig = ConversationSwiftUIConfigCenter.shared.current()
     if let actionHandler = currentConfig.actionHandler {
       actionHandler(action)
@@ -188,6 +210,10 @@ public final class ConversationListViewModel: ObservableObject {
     }
     if action == .scanQR, let qrScanHandler = currentConfig.qrScanHandler {
       qrScanHandler()
+      return
+    }
+    if let presentationFallback {
+      presentationFallback(action)
       return
     }
     showToast(defaultActionToast(action))
@@ -202,34 +228,57 @@ public final class ConversationListViewModel: ObservableObject {
   }
 
   public func select(_ row: ConversationRowState) {
-    clearAtRecord(row.conversationId)
-    guard let route = row.routeContext else {
-      showToast(NEConversationUIKitSwiftUIBundle.localized("unknown", value: "[Unknown Message]"))
-      return
-    }
+    select(row, beginSelection: nil)
+  }
 
-    if row.targetKind == .p2p,
-       let targetId = row.targetId {
-      NEAIRobotManager.shared.checkIfRobot(targetId) { [weak self] isRobot in
-        Task { @MainActor in
-          var resolved = route
-          resolved.isRobot = isRobot
-          self?.openRoute(resolved)
-        }
+  func select(_ row: ConversationRowState,
+              beginSelection: (() -> ConversationSearchSelectionAttempt?)?) {
+    withSelectionAttempt(beginSelection) { attempt in
+      clearAtRecord(row.conversationId)
+      guard let route = row.routeContext else {
+        showToast(NEConversationUIKitSwiftUIBundle.localized("unknown", value: "[Unknown Message]"))
+        return
       }
-    } else {
-      openRoute(route)
+
+      if row.targetKind == .p2p,
+         let targetId = row.targetId {
+        var resolved = route
+        resolved.isRobot = NEAIRobotManager.shared.isRobot(targetId)
+        openRoute(resolved, selectionAttempt: attempt)
+      } else {
+        openRoute(route, selectionAttempt: attempt)
+      }
     }
   }
 
   public func selectAIUser(_ aiUser: ConversationAIUserState) {
-    openRoute(ConversationRouteContext(
-      conversationId: aiUser.conversationId,
-      targetId: aiUser.id,
-      kind: .p2p,
-      title: aiUser.title,
-      isRobot: false
-    ))
+    selectAIUser(aiUser, beginSelection: nil)
+  }
+
+  func selectAIUser(_ aiUser: ConversationAIUserState,
+                    beginSelection: (() -> ConversationSearchSelectionAttempt?)?) {
+    withSelectionAttempt(beginSelection) { attempt in
+      openRoute(ConversationRouteContext(
+        conversationId: aiUser.conversationId,
+        targetId: aiUser.id,
+        kind: .p2p,
+        title: aiUser.title,
+        isRobot: false
+      ), selectionAttempt: attempt)
+    }
+  }
+
+  private func withSelectionAttempt(_ beginSelection: (() -> ConversationSearchSelectionAttempt?)?,
+                                    perform: (ConversationSearchSelectionAttempt?) -> Void) {
+    let attempt: ConversationSearchSelectionAttempt?
+    if let beginSelection {
+      guard let captured = beginSelection() else { return }
+      attempt = captured
+    } else {
+      attempt = nil
+    }
+    defer { attempt?.finish() }
+    perform(attempt)
   }
 
   public func toggleStickTop(_ row: ConversationRowState) {
@@ -281,6 +330,10 @@ public final class ConversationListViewModel: ObservableObject {
     state.pendingRoute = nil
   }
 
+  public var allConversationRows: [ConversationRowState] {
+    rows(from: ConversationSortPolicy.sorted(Array(snapshotById.values)))
+  }
+
   private func installListeners() {
     dataSource.addListener(
       onCreated: { [weak self] snapshot in
@@ -291,6 +344,7 @@ public final class ConversationListViewModel: ObservableObject {
           let accountIds = snapshot.type == .CONVERSATION_TYPE_P2P
             ? [snapshot.targetId].compactMap { $0 }
             : []
+          self.refreshRobotIdentities(accountIds: accountIds)
           self.refreshP2PUserInfos(accountIds: accountIds)
         }
       },
@@ -303,6 +357,7 @@ public final class ConversationListViewModel: ObservableObject {
           let accountIds = active.compactMap { snapshot in
             snapshot.type == .CONVERSATION_TYPE_P2P ? snapshot.targetId : nil
           }
+          self.refreshRobotIdentities(accountIds: accountIds)
           self.refreshP2PUserInfos(accountIds: accountIds)
         }
       },
@@ -319,11 +374,17 @@ public final class ConversationListViewModel: ObservableObject {
         Task { @MainActor in
           guard let self else { return }
           self.isSyncFinished = true
+          let shouldRefresh = self.shouldRefreshAfterReconnect && !self.networkWasBroken
+          if shouldRefresh {
+            self.shouldRefreshAfterReconnect = false
+          }
           self.pendingInitialCompletion?()
           self.pendingInitialCompletion = nil
           if self.shouldReloadAfterInitialSync {
             self.shouldReloadAfterInitialSync = false
             self.loadInitial()
+          } else if shouldRefresh {
+            self.refreshAfterReconnect()
           }
         }
       },
@@ -469,10 +530,10 @@ public final class ConversationListViewModel: ObservableObject {
       Task { @MainActor in
         guard let self else { return }
         guard IMKitConfigCenter.shared.enableAIUser else {
-          self.state.aiUsers = []
+          self.updateAIUserRows([])
           return
         }
-        self.state.aiUsers = ConversationRowMapper.aiUserRows(from: users)
+        self.updateAIUserRows(ConversationRowMapper.aiUserRows(from: users))
       }
     }
     .store(in: listenerBag)
@@ -483,7 +544,9 @@ public final class ConversationListViewModel: ObservableObject {
         object: nil,
         queue: .main
       ) { [weak self] _ in
-        Task { @MainActor in self?.refreshRows() }
+        Task { @MainActor [weak self] in
+          self?.refreshRows()
+        }
       }
     )
     notificationTokens.append(
@@ -495,7 +558,9 @@ public final class ConversationListViewModel: ObservableObject {
         guard let conversationId = notification.object as? String else {
           return
         }
-        self?.dataSource.deleteConversation(conversationId: conversationId) { _ in }
+        Task { @MainActor [weak self] in
+          self?.dataSource.deleteConversation(conversationId: conversationId) { _ in }
+        }
       }
     )
     notificationTokens.append(
@@ -507,8 +572,42 @@ public final class ConversationListViewModel: ObservableObject {
         guard let conversationId = notification.object as? String else {
           return
         }
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
           self?.clearUnreadSnapshot(conversationId: conversationId)
+        }
+      }
+    )
+    notificationTokens.append(
+      NotificationCenter.default.addObserver(
+        forName: NEAIRobotManager.robotDidRemoveNotification,
+        object: nil,
+        queue: .main
+      ) { [weak self] notification in
+        guard let accountId = notification.object as? String,
+              let conversationId = V2NIMConversationIdUtil.p2pConversationId(accountId) else {
+          return
+        }
+        Task { @MainActor [weak self] in
+          guard let self, self.snapshotById[conversationId] != nil else { return }
+          self.refreshRows()
+        }
+      }
+    )
+    notificationTokens.append(
+      NotificationCenter.default.addObserver(
+        forName: NEAIRobotManager.robotDisplayInfoDidChangeNotification,
+        object: nil,
+        queue: .main
+      ) { [weak self] notification in
+        guard let accountIds = notification.object as? [String] else {
+          return
+        }
+        Task { @MainActor [weak self] in
+          guard let self,
+                accountIds.contains(where: self.p2pAccountIds.contains) else {
+            return
+          }
+          self.refreshRows()
         }
       }
     )
@@ -606,13 +705,26 @@ public final class ConversationListViewModel: ObservableObject {
   }
 
   private func refreshRows() {
-    let rows = ConversationSortPolicy.sorted(Array(snapshotById.values)).map {
-      ConversationRowMapper.row(from: $0, onlineStatus: onlineStatusByConversationId)
-    }
-    guard state.rows != rows else {
+    let nextRows = rows(from: ConversationSortPolicy.sorted(Array(snapshotById.values)))
+    guard state.rows != nextRows else {
       return
     }
-    state.rows = rows
+    state.rows = nextRows
+  }
+
+  private func refreshRobotIdentities(accountIds: [String]) {
+    for accountId in Set(accountIds) where !accountId.isEmpty {
+      NEAIRobotManager.shared.checkIfRobot(accountId) { [weak self] isRobot in
+        guard isRobot else { return }
+        Task { @MainActor in
+          self?.refreshRows()
+        }
+      }
+    }
+  }
+
+  private func rows(from snapshots: [ConversationItemSnapshot]) -> [ConversationRowState] {
+    snapshots.map { ConversationRowMapper.row(from: $0, onlineStatus: onlineStatusByConversationId) }
   }
 
   private func clearUnreadSnapshot(conversationId: String) {
@@ -808,11 +920,16 @@ public final class ConversationListViewModel: ObservableObject {
 
   private func loadAIUsers() {
     guard IMKitConfigCenter.shared.enableAIUser else {
-      state.aiUsers = []
+      updateAIUserRows([])
       return
     }
     NEAIUserManager.shared.getAIUserList()
-    state.aiUsers = ConversationRowMapper.aiUserRows(from: NEAIUserManager.shared.getAllAIUsers())
+    updateAIUserRows(ConversationRowMapper.aiUserRows(from: NEAIUserManager.shared.getAllAIUsers()))
+  }
+
+  private func updateAIUserRows(_ rows: [ConversationAIUserState]) {
+    guard state.aiUsers != rows else { return }
+    state.aiUsers = rows
   }
 
   private func applyOnlineState(_ state: NESwiftUIUserOnlineState,
@@ -873,20 +990,18 @@ public final class ConversationListViewModel: ObservableObject {
   }
 
   private func handleConnectStatus(_ status: V2NIMConnectStatus) {
-    if status == .CONNECT_STATUS_WAITING {
+    if status == .CONNECT_STATUS_WAITING || status == .CONNECT_STATUS_DISCONNECTED {
       networkWasBroken = true
+      isSyncFinished = false
+      shouldRefreshAfterReconnect = true
       state.networkBroken = true
       invalidateOnlineSubscriptions()
     } else if status == .CONNECT_STATUS_CONNECTED {
-      let shouldRefresh = networkWasBroken
       networkWasBroken = false
       state.networkBroken = false
-      if shouldRefresh {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-          Task { @MainActor in
-            self?.refreshAfterReconnect()
-          }
-        }
+      if shouldRefreshAfterReconnect, isSyncFinished {
+        shouldRefreshAfterReconnect = false
+        refreshAfterReconnect()
       }
     }
   }
@@ -900,9 +1015,15 @@ public final class ConversationListViewModel: ObservableObject {
     )
   }
 
-  private func openRoute(_ route: ConversationRouteContext) {
-    state.pendingRoute = route
+  private func openRoute(_ route: ConversationRouteContext,
+                         selectionAttempt: ConversationSearchSelectionAttempt?) {
+    // The nil consumer preserves the original publication-before-customer order.
+    // An owned click is delivered directly only after all reentrant callbacks.
+    if selectionAttempt == nil { state.pendingRoute = route }
     config.routeHandler?(route)
+    if let selectionAttempt, selectionAttempt.isCurrent() {
+      selectionAttempt.open(route)
+    }
   }
 
   private func ensureNetworkForMutation(allowOfflineDelete: Bool) -> Bool {
@@ -926,7 +1047,7 @@ public final class ConversationListViewModel: ObservableObject {
     case .addFriend:
       return NEConversationUIKitSwiftUIBundle.localized("add_friend", value: "Add Contacts")
     case .joinTeam:
-      return NECommonUIKitSwiftUIBundle.localized("join_team", fallback: "Join Team")
+      return NEBaseUIKitSwiftUIBundle.localized("join_team", fallback: "Join Team")
     case .createDiscussion:
       return NEConversationUIKitSwiftUIBundle.localized("create_discussion_group", value: "Create Discussion")
     case .createSeniorTeam:

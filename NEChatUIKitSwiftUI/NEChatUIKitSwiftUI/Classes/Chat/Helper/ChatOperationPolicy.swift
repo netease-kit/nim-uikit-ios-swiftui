@@ -82,9 +82,7 @@ public enum ChatOperationPolicy {
     case .call:
       base = [.delete, .multiSelect]
     case .unsupported:
-      base = row.customPayload == nil
-        ? [.reply, .pin, .delete, .revoke, .multiSelect]
-        : [.delete, .multiSelect, .collect]
+      base = [.delete, .multiSelect]
     case .audio:
       base = [.reply, .pin, .delete, .revoke, .multiSelect, .collect, .voiceToText]
     case .location, .image, .video, .file, .custom, .multiForward:
@@ -183,6 +181,10 @@ public enum ChatOperationPolicy {
                                            allowsUnsupportedCustomOperations: Bool) -> Bool {
     if case .system = row.direction {
       return false
+    }
+
+    if case .unsupported = primaryContent(row.content) {
+      return operation == .delete || operation == .multiSelect
     }
 
     if context.kind == .botSubSession,
@@ -344,17 +346,6 @@ public enum ChatOperationPolicy {
       return isFinished
     default:
       return true
-    }
-  }
-
-  private static func isTranslatable(_ content: MessageContentState) -> Bool {
-    switch primaryContent(content) {
-    case .text, .richText:
-      return !displayText(for: content).isEmpty
-    case .aiStream(_, let isFinished, _):
-      return isFinished && !displayText(for: content).isEmpty
-    default:
-      return false
     }
   }
 

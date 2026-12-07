@@ -4,7 +4,7 @@
 
 import Foundation
 import NEChatKit
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 
 enum ChatAvatarURLResolver {
   static func url(from value: String?) -> URL? {

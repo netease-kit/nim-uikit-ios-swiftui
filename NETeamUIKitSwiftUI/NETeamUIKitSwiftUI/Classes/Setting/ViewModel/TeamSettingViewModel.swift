@@ -438,10 +438,10 @@ public final class TeamSettingViewModel: ObservableObject {
 
   private func bindSettingEvents() {
     trace("bindSettingEvents begin teamId=\(teamId)")
-    settingListenerBag = teamRepo.addSwiftUITeamSettingListener(teamId: teamId) { [weak self] in
-      debugPrint("[NETeamUIKitSwiftUI] groupSettingTrace TeamSettingViewModel settingListenerChanged selfAlive=\(self != nil) main=\(Thread.isMainThread)")
+    settingListenerBag = teamRepo.addSwiftUITeamConversationListener(teamId: teamId) { [weak self] isPinned in
+      debugPrint("[NETeamUIKitSwiftUI] groupSettingTrace TeamSettingViewModel conversationPinnedChanged selfAlive=\(self != nil) pinned=\(isPinned) main=\(Thread.isMainThread)")
       Task { @MainActor in
-        self?.refreshSettingSnapshotSilently()
+        self?.applyConversationPinnedIfNeeded(isPinned)
       }
     }
 
@@ -456,6 +456,16 @@ public final class TeamSettingViewModel: ObservableObject {
       }
     }
     trace("bindSettingEvents end teamId=\(teamId) bag=\(settingListenerBag != nil) profileToken=\(profileListenerToken != nil)")
+  }
+
+  private func applyConversationPinnedIfNeeded(_ isPinned: Bool) {
+    guard toggleGeneration[.conversationPinned] == nil,
+          var snapshot = state.snapshot,
+          snapshot.isConversationPinned != isPinned else {
+      return
+    }
+    snapshot.isConversationPinned = isPinned
+    apply(snapshot)
   }
 
   private func apply(_ snapshot: NETeamSwiftUISettingSnapshot) {
@@ -697,7 +707,6 @@ public final class TeamSettingViewModel: ObservableObject {
         TeamSettingRowState(
           id: "teamNick",
           title: NETeamUIKitSwiftUIBundle.localized(NETeamLocalizableKey.teamNick, value: "My Alias in Group"),
-          value: snapshot.currentTeamNick,
           kind: .navigation(.editNick(teamId: snapshot.teamId, teamType: teamType))
         )
       )

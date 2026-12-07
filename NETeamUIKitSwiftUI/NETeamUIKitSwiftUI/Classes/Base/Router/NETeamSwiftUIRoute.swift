@@ -62,6 +62,8 @@ private extension NETeamSwiftUITeamType {
       return "normal"
     case .superTeam:
       return "superTeam"
+    @unknown default:
+      return "normal"
     }
   }
 }

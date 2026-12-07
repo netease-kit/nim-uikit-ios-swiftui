@@ -5,7 +5,7 @@
 import Combine
 import Foundation
 import NEChatKit
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import NIMSDK
 
 @MainActor
@@ -90,12 +90,21 @@ public final class ConversationSearchViewModel: ObservableObject {
 
   public func select(_ row: ConversationSearchRowState,
                      completion: @escaping (ConversationRouteContext) -> Void) {
+    select(row, mayHandleResult: nil, completion: completion, selectionDidFinish: nil)
+  }
+
+  func select(_ row: ConversationSearchRowState,
+              mayHandleResult: (() -> Bool)?,
+              completion: @escaping (ConversationRouteContext) -> Void,
+              selectionDidFinish: (() -> Void)?) {
     if row.targetKind == .team {
       teamRepo.getTeamInfo(row.targetId) { [weak self] team, error in
         Task { @MainActor in
+          defer { selectionDidFinish?() }
           guard let self else {
             return
           }
+          guard mayHandleResult?() != false else { return }
           if let error {
             let message = NEConversationErrorMessageMapper.message(
               for: error,
@@ -119,6 +128,8 @@ public final class ConversationSearchViewModel: ObservableObject {
         }
       }
     } else {
+      defer { selectionDidFinish?() }
+      guard mayHandleResult?() != false else { return }
       completion(row.routeContext)
     }
   }
@@ -156,13 +167,21 @@ public final class ConversationSearchViewModel: ObservableObject {
             !NEFriendUserCache.shared.isBlockAccount(accountId) else {
         return nil
       }
-      let title = friend.showName(true) ?? accountId
-      let titleRange = highlightRange(in: title, keyword: keyword)
-      let accountRange = highlightRange(in: accountId, keyword: keyword)
-      if !keyword.isEmpty {
-        guard titleRange != nil || accountRange != nil else {
-          return nil
-        }
+      let result = keyword.isEmpty ? nil : NETeamMemberSearchMatcher.result(
+        keyword: keyword,
+        teamNick: nil,
+        friendAlias: friend.friend?.alias,
+        userNickname: friend.user?.name,
+        accountId: accountId
+      )
+      if !keyword.isEmpty, result == nil {
+        return nil
+      }
+      let title = result?.primaryDisplayText ?? friend.showName(true) ?? accountId
+      let subtitle = result?.secondaryDisplayText ?? (keyword.isEmpty ? accountId : nil)
+      let titleRange = result.flatMap { stringRange($0.primaryDisplayMatchRange, in: $0.primaryDisplayText) }
+      let subtitleRange = result.flatMap { result in
+        result.secondaryDisplayText.flatMap { stringRange(result.secondaryDisplayMatchRange, in: $0) }
       }
       guard let conversationId = V2NIMConversationIdUtil.p2pConversationId(accountId) else {
         return nil
@@ -174,9 +193,9 @@ public final class ConversationSearchViewModel: ObservableObject {
         targetId: accountId,
         targetKind: .p2p,
         title: title,
-        subtitle: accountId,
+        subtitle: subtitle,
         highlightedTitleRange: titleRange,
-        highlightedSubtitleRange: accountRange,
+        highlightedSubtitleRange: subtitleRange,
         avatar: ConversationAvatarState(
           imageURL: NECommonAvatarDisplayResolver.url(from: friend.user?.avatar),
           initials: friend.showName(false) ?? accountId,
@@ -186,36 +205,41 @@ public final class ConversationSearchViewModel: ObservableObject {
     }
     .sorted { $0.title.localizedCompare($1.title) == .orderedAscending }
 
-    let teamRows = teams.compactMap { team -> ConversationSearchRowState? in
-      let title = team.getShowName()
-      let titleRange = highlightRange(in: title, keyword: keyword)
-      if !keyword.isEmpty {
-        guard titleRange != nil else {
+    let teamRows = teams
+      .sorted { $0.name.localizedCompare($1.name) == .orderedAscending }
+      .compactMap { team -> ConversationSearchRowState? in
+        let result = keyword.isEmpty ? nil : NETeamMemberSearchMatcher.displayResult(
+          keyword: keyword,
+          text: team.name
+        )
+        if !keyword.isEmpty, result == nil {
           return nil
         }
-      }
-      guard let conversationId = V2NIMConversationIdUtil.teamConversationId(team.teamId) else {
-        return nil
-      }
-      let section: ConversationSearchSectionKind = team.isDisscuss() ? .discussion : .senior
-      return ConversationSearchRowState(
-        id: "\(section.rawValue).\(team.teamId)",
-        section: section,
-        conversationId: conversationId,
-        targetId: team.teamId,
-        targetKind: .team,
-        title: title,
-        subtitle: nil,
-        highlightedTitleRange: titleRange,
-        highlightedSubtitleRange: nil,
-        avatar: ConversationAvatarState(
-          imageURL: NECommonAvatarDisplayResolver.url(from: team.avatar),
-          initials: team.getShortName(),
-          hashID: team.teamId
+        let title = result?.primaryDisplayText ?? team.name
+        let titleRange = result.flatMap {
+          stringRange($0.primaryDisplayMatchRange, in: $0.primaryDisplayText)
+        }
+        guard let conversationId = V2NIMConversationIdUtil.teamConversationId(team.teamId) else {
+          return nil
+        }
+        let section: ConversationSearchSectionKind = team.isDisscuss() ? .discussion : .senior
+        return ConversationSearchRowState(
+          id: "\(section.rawValue).\(team.teamId)",
+          section: section,
+          conversationId: conversationId,
+          targetId: team.teamId,
+          targetKind: .team,
+          title: title,
+          subtitle: nil,
+          highlightedTitleRange: titleRange,
+          highlightedSubtitleRange: nil,
+          avatar: ConversationAvatarState(
+            imageURL: NECommonAvatarDisplayResolver.url(from: team.avatar),
+            initials: team.getShortName(),
+            hashID: team.teamId
+          )
         )
-      )
-    }
-    .sorted { $0.title.localizedCompare($1.title) == .orderedAscending }
+      }
 
     let discussionRows = teamRows.filter { $0.section == .discussion }
     let seniorRows = teamRows.filter { $0.section == .senior }
@@ -251,11 +275,11 @@ public final class ConversationSearchViewModel: ObservableObject {
     )
   }
 
-  private func highlightRange(in text: String?,
-                              keyword: String) -> Range<String.Index>? {
-    guard let text, !text.isEmpty, !keyword.isEmpty else {
+  private func stringRange(_ range: NSRange, in text: String) -> Range<String.Index>? {
+    guard range.location != NSNotFound,
+          NSMaxRange(range) <= (text as NSString).length else {
       return nil
     }
-    return text.range(of: keyword, options: [.caseInsensitive, .diacriticInsensitive])
+    return Range(range, in: text)
   }
 }

@@ -174,3 +174,8 @@
 "chat_camera_use_video" = "Use Video";
 "forward_no_friends" = "No friends";
 "forward_no_teams" = "No group chats";
+
+"poc_password_placeholder"="Password";
+"poc_clear_config_action"="Clear Private Deployment Configuration";
+"poc_clear_config_confirmation"="Clear the private deployment configuration?";
+"poc_clear_config_success"="Configuration cleared. Please restart the app.";

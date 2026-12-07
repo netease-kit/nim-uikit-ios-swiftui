@@ -4,7 +4,7 @@
 
 import NEChatKit
 import NEChatUIKitSwiftUI
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import NIMSDK
 import SwiftUI
 import WebKit
@@ -63,6 +63,12 @@ enum DemoSettingStyle {
     }
 }
 
+private struct DemoNavigationTextAction {
+    let title: String
+    var foregroundColor: ((ThemeMode) -> Color)? = nil
+    let perform: () -> Void
+}
+
 private struct DemoNavigationPage<Content: View>: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.neCommonLocalBackAction) private var localBackAction
@@ -71,7 +77,8 @@ private struct DemoNavigationPage<Content: View>: View {
     var title: String
     var background: Color?
     var trailingWidth: CGFloat = 60
-    var trailing: AnyView?
+    var trailingAction: DemoNavigationTextAction?
+    @Environment(\.neAdaptiveNavigationContext) private var navigationContext
     @ViewBuilder var content: () -> Content
 
     init(title: String,
@@ -79,19 +86,19 @@ private struct DemoNavigationPage<Content: View>: View {
          @ViewBuilder content: @escaping () -> Content) {
         self.title = title
         self.background = background
-        trailing = nil
+        trailingAction = nil
         self.content = content
     }
 
-    init<Trailing: View>(title: String,
-                         background: Color? = nil,
-                         trailingWidth: CGFloat = 60,
-                         @ViewBuilder trailing: @escaping () -> Trailing,
-                         @ViewBuilder content: @escaping () -> Content) {
+    init(title: String,
+         background: Color? = nil,
+         trailingWidth: CGFloat = 60,
+         trailingAction: DemoNavigationTextAction?,
+         @ViewBuilder content: @escaping () -> Content) {
         self.title = title
         self.background = background
         self.trailingWidth = trailingWidth
-        self.trailing = AnyView(trailing())
+        self.trailingAction = trailingAction
         self.content = content
     }
 
@@ -106,11 +113,12 @@ private struct DemoNavigationPage<Content: View>: View {
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
         .environment(\.neChatChildRouteBackAction, nil)
+        .neAdaptiveNavigationPage(navigationContext)
     }
 
     @ViewBuilder
     private var navigationBar: some View {
-        if let trailing {
+        if let trailingAction {
             NECommonNavigationBarView(
                 title: title,
                 backAction: performBack,
@@ -119,8 +127,12 @@ private struct DemoNavigationPage<Content: View>: View {
                 separatorColor: Color(hex: 0xDBE0E8),
                 showsSeparator: false
             ) {
-                trailing
+                DemoNavigationTextButton(title: trailingAction.title,
+                    foregroundColor: trailingAction.foregroundColor, action: trailingAction.perform)
             }
+            .neAdaptiveCustomNavigationActions([.init(
+                label: .init(id: "mine.save", title: trailingAction.title),
+                perform: trailingAction.perform)])
             .neCommonTheme(DemoSettingStyle.commonTheme(environment.themeMode))
         } else {
             NECommonNavigationBarView(
@@ -183,6 +195,7 @@ struct DemoSettingRow: View {
     @EnvironmentObject private var environment: AppEnvironment
     var title: String
     var iconName: String?
+    var subtitle: String?
     var detail: String?
     var showChevron = true
 
@@ -191,9 +204,17 @@ struct DemoSettingRow: View {
             if let iconName {
                 ExampleAssetIcon(name: iconName, size: 20)
             }
-            Text(title)
-                .font(.system(size: 16))
-                .foregroundColor(DemoSettingStyle.titleColor(environment.themeMode))
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(.system(size: 16))
+                    .foregroundColor(DemoSettingStyle.titleColor(environment.themeMode))
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.system(size: 13))
+                        .foregroundColor(DemoSettingStyle.secondaryColor)
+                        .lineLimit(2)
+                }
+            }
             Spacer(minLength: 12)
             if let detail, !detail.isEmpty {
                 Text(detail)
@@ -207,7 +228,7 @@ struct DemoSettingRow: View {
                     .foregroundColor(DemoSettingStyle.chevronColor)
             }
         }
-        .frame(height: 52)
+        .frame(height: subtitle?.isEmpty == false ? 73 : 52)
         .padding(.leading, iconName == nil ? 20 : 20)
         .padding(.trailing, 20)
     }
@@ -216,6 +237,7 @@ struct DemoSettingRow: View {
 struct DemoSwitchRow: View {
     @EnvironmentObject private var environment: AppEnvironment
     var title: String
+    var subtitle: String?
     @Binding var isOn: Bool
     var onChange: (Bool) -> Void
 
@@ -227,12 +249,20 @@ struct DemoSwitchRow: View {
                 onChange(value)
             }
         )) {
-            Text(title)
-                .font(.system(size: 16))
-                .foregroundColor(DemoSettingStyle.titleColor(environment.themeMode))
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(.system(size: 16))
+                    .foregroundColor(DemoSettingStyle.titleColor(environment.themeMode))
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.system(size: 13))
+                        .foregroundColor(DemoSettingStyle.secondaryColor)
+                        .lineLimit(2)
+                }
+            }
         }
         .toggleStyle(SwitchToggleStyle(tint: DemoSettingStyle.themeColor(environment.themeMode)))
-        .frame(height: 52)
+        .frame(height: subtitle?.isEmpty == false ? 73 : 52)
         .padding(.horizontal, 20)
     }
 }
@@ -254,7 +284,12 @@ struct MineView: View {
     @State private var user: NEUserWithFriend?
     @State private var toast: NECommonToastState?
     @State private var showGenderPicker = false
+    @State private var genderChoiceDialog: NECommonDialogState?
     @State private var showBirthdayPicker = false
+    /// 生日选择器的当前日期提升到页面级：自适应下「确定」投影到侧栏，需要页面持有该状态。
+    @State private var birthdayDate = Date()
+    @Environment(\.neAdaptiveNavigationContext) private var navigationContext
+    @Environment(\.neAdaptiveColumnOverlayCenter) private var columnOverlayCenter
     @State private var isSavingAvatar = false
 
     private var accountId: String {
@@ -281,7 +316,9 @@ struct MineView: View {
     }
 
     var body: some View {
-        DemoNavigationPage(title: localizable("person_info")) {
+        DemoNavigationPage(
+            title: localizable("person_info")
+        ) {
             ScrollView {
                 VStack(spacing: 0) {
                     personInfoSection
@@ -293,18 +330,15 @@ struct MineView: View {
             .background(DemoSettingStyle.pageBackground(environment.themeMode).ignoresSafeArea())
         }
         .onAppear(perform: loadUser)
-        .confirmationDialog(
-            localizable("gender"),
-            isPresented: $showGenderPicker,
-            titleVisibility: .visible
-        ) {
-            Button(localizable("male")) {
-                updateGender(.GENDER_MALE)
+        .overlay {
+            if let dialog = genderChoiceDialog {
+                ChatActionSheetView(
+                    actions: dialog.actions,
+                    token: ChatSwiftUIConfigCenter.shared.current().themeToken,
+                    onSelect: handleGenderChoice,
+                    onCancel: { genderChoiceDialog = nil }
+                )
             }
-            Button(localizable("female")) {
-                updateGender(.GENDER_FEMALE)
-            }
-            Button(localizable("cancel"), role: .cancel) {}
         }
         .neCommonToastOverlay(toast, placement: .top, topPadding: 52) { toast in
             if self.toast?.id == toast.id {
@@ -312,101 +346,192 @@ struct MineView: View {
             }
         }
         .neCommonBlockingLoadingOverlay(isPresented: isSavingAvatar, fallbackText: localizable("save"))
-        .overlay {
-            if showBirthdayPicker {
-                BirthdayPickerSheet(
-                    initialBirthday: user?.user?.birthday,
-                    mode: environment.themeMode,
-                    onCancel: {
-                        withAnimation(.easeOut(duration: 0.18)) {
-                            showBirthdayPicker = false
-                        }
-                    },
-                    onConfirm: { birthday in
-                        withAnimation(.easeOut(duration: 0.18)) {
-                            showBirthdayPicker = false
-                        }
-                        updateProfile(.birthday, value: birthday)
-                    }
-                )
-                .environmentObject(environment)
-                .transition(.opacity)
+        .overlay { legacyBirthdayPicker }
+        // 自适应：生日选择器是列内覆盖页，而不是页面内 `.overlay`。侧栏返回由
+        // 覆盖中心只关这一层，右侧「确认」由覆盖页的 railAction 承接，与 Swift
+        // 的 `BirthdayDatePickerView(id.adaptive.columnOverlay)` 一致。
+        .neAdaptiveColumnOverlay(
+            isPresented: adaptiveBirthdayPresented,
+            detent: .bottom(maxHeight: 229),
+            dimOpacity: 0.25,
+            railAction: birthdayConfirmRailAction
+        ) {
+            birthdayPickerSheet
+        }
+    }
+
+    private var legacyBirthdayPicker: some View {
+        Group {
+            if showBirthdayPicker, columnOverlayCenter == nil {
+                birthdayPickerSheet
+                    .transition(.opacity)
             }
         }
     }
 
+    private var adaptiveBirthdayPresented: Binding<Bool> {
+        Binding(
+            get: { columnOverlayCenter != nil && showBirthdayPicker },
+            set: { isPresented in
+                guard !isPresented else { return }
+                withAnimation(.easeOut(duration: 0.18)) {
+                    showBirthdayPicker = false
+                }
+            }
+        )
+    }
+
+    private var birthdayPickerSheet: some View {
+        BirthdayPickerSheet(
+            selectedDate: $birthdayDate,
+            mode: environment.themeMode,
+            onCancel: {
+                withAnimation(.easeOut(duration: 0.18)) {
+                    showBirthdayPicker = false
+                }
+            },
+            onConfirm: { birthday in
+                withAnimation(.easeOut(duration: 0.18)) {
+                    showBirthdayPicker = false
+                }
+                updateProfile(.birthday, value: birthday)
+            }
+        )
+        .environmentObject(environment)
+    }
+
+    private var birthdayConfirmRailAction: NEAdaptiveNavigationAction {
+        NEAdaptiveNavigationAction(
+            label: .init(id: "mine.birthday.confirm", title: localizable("ok")),
+            perform: {
+                let birthday = Self.birthdayFormatter.string(from: birthdayDate)
+                withAnimation(.easeOut(duration: 0.18)) {
+                    showBirthdayPicker = false
+                }
+                updateProfile(.birthday, value: birthday)
+            }
+        )
+    }
+
+    /// 自适应：生日选择器打开时，页内「取消/确定」投影为侧栏「确认」（与 Swift 的 id.sureButton 一致）。
+    private func presentGenderChoice() {
+        let actions: [NECommonDialogAction] = [
+            .init(id: "male", title: localizable("male")),
+            .init(id: "female", title: localizable("female")),
+            .init(id: "cancel", title: localizable("cancel"), role: .cancel),
+        ]
+        let dialog = NECommonDialogState(
+            id: "genderChoice",
+            title: localizable("gender"),
+            presentationStyle: .actionSheet,
+            actions: actions
+        )
+        if environment.themeMode == .normal {
+            ChatSystemActionSheet.present(
+                actions: actions,
+                onSelect: { handleGenderChoice($0) },
+                onCancel: { genderChoiceDialog = nil }
+            )
+        } else {
+            genderChoiceDialog = dialog
+        }
+    }
+
+    private func handleGenderChoice(_ action: NECommonDialogAction) {
+        genderChoiceDialog = nil
+        switch action.id {
+        case "male":
+            updateGender(.GENDER_MALE)
+        case "female":
+            updateGender(.GENDER_FEMALE)
+        default:
+            break
+        }
+    }
+
+    static let birthdayFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter
+    }()
+
     private var personInfoSection: some View {
         DemoSettingSection(topPadding: 0) {
-            Button {
-                selectAvatar()
-            } label: {
-                avatarLine
-            }
-            .buttonStyle(.plain)
-            DemoDivider()
-            NavigationLink(
-                destination: ProfileTextEditView(
-                    editType: .nickname,
-                    initialText: displayName,
-                    onSave: { value, completion in
-                        updateProfile(.nickname, value: value, completion: completion)
-                    }
-                )
-                .demoHidesTabBar()
-            ) {
-                infoLine(localizable("nickname"), displayName, titleWidth: 90)
-            }
-            .buttonStyle(.plain)
-            DemoDivider()
-            accountLine
-            DemoDivider()
-            Button {
-                showGenderPicker = true
-            } label: {
-                infoLine(localizable("gender"), genderText, titleWidth: 60)
-            }
-            .buttonStyle(.plain)
-            DemoDivider()
-            Button {
-                withAnimation(.easeOut(duration: 0.18)) {
-                    showBirthdayPicker = true
+            Group {
+                Button {
+                    selectAvatar()
+                } label: {
+                    avatarLine
                 }
-            } label: {
-                infoLine(localizable("birthday"), user?.user?.birthday ?? "", titleWidth: 80)
-            }
-            .buttonStyle(.plain)
-            DemoDivider()
-            NavigationLink(
-                destination: ProfileTextEditView(
-                    editType: .phone,
-                    initialText: user?.user?.mobile ?? "",
-                    onSave: { value, completion in
-                        updateProfile(.phone, value: value, completion: completion)
-                    }
-                )
-                .demoHidesTabBar()
-            ) {
-                infoLine(localizable("phone"), user?.user?.mobile ?? "", titleWidth: 60)
-            }
-            .buttonStyle(.plain)
-            DemoDivider()
-            NavigationLink(
-                destination: ProfileTextEditView(
-                    editType: .email,
-                    initialText: user?.user?.email ?? "",
-                    onSave: { value, completion in
-                        guard value.isEmpty || Self.isValidEmail(value) else {
-                            completion(.failure(ProfileSaveFailure(message: localizable("change_email_failure"))))
-                            return
+                .buttonStyle(.plain)
+                DemoDivider()
+                NavigationLink(
+                    destination: ProfileTextEditView(
+                        editType: .nickname,
+                        initialText: displayName,
+                        onSave: { value, completion in
+                            updateProfile(.nickname, value: value, completion: completion)
                         }
-                        updateProfile(.email, value: value, completion: completion)
-                    }
-                )
-                .demoHidesTabBar()
-            ) {
-                infoLine(localizable("email"), user?.user?.email ?? "", titleWidth: 60)
+                    )
+                    .demoHidesTabBar().demoAdaptiveMineChildPage()
+                ) {
+                    infoLine(localizable("nickname"), displayName, titleWidth: 90)
+                }
+                .buttonStyle(.plain)
+                DemoDivider()
+                accountLine
+                DemoDivider()
+                Button {
+                    presentGenderChoice()
+                } label: {
+                    infoLine(localizable("gender"), genderText, titleWidth: 60)
+                }
+                .buttonStyle(.plain)
+                DemoDivider()
             }
-            .buttonStyle(.plain)
+            Group {
+                Button {
+                    birthdayDate = Self.birthdayFormatter.date(from: user?.user?.birthday ?? "") ?? Date()
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        showBirthdayPicker = true
+                    }
+                } label: {
+                    infoLine(localizable("birthday"), user?.user?.birthday ?? "", titleWidth: 80)
+                }
+                .buttonStyle(.plain)
+                DemoDivider()
+                NavigationLink(
+                    destination: ProfileTextEditView(
+                        editType: .phone,
+                        initialText: user?.user?.mobile ?? "",
+                        onSave: { value, completion in
+                            updateProfile(.phone, value: value, completion: completion)
+                        }
+                    )
+                    .demoHidesTabBar().demoAdaptiveMineChildPage()
+                ) {
+                    infoLine(localizable("phone"), user?.user?.mobile ?? "", titleWidth: 60)
+                }
+                .buttonStyle(.plain)
+                DemoDivider()
+                NavigationLink(
+                    destination: ProfileTextEditView(
+                        editType: .email,
+                        initialText: user?.user?.email ?? "",
+                        onSave: { value, completion in
+                            guard value.isEmpty || Self.isValidEmail(value) else {
+                                completion(.failure(ProfileSaveFailure(message: localizable("change_email_failure"))))
+                                return
+                            }
+                            updateProfile(.email, value: value, completion: completion)
+                        }
+                    )
+                    .demoHidesTabBar().demoAdaptiveMineChildPage()
+                ) {
+                    infoLine(localizable("email"), user?.user?.email ?? "", titleWidth: 60)
+                }
+                .buttonStyle(.plain)
+            }
         }
     }
 
@@ -420,7 +545,7 @@ struct MineView: View {
                         updateProfile(.signature, value: value, completion: completion)
                     }
                 )
-                .demoHidesTabBar()
+                .demoHidesTabBar().demoAdaptiveMineChildPage()
             ) {
                 infoLine(localizable("individuality_sign"), user?.user?.sign ?? "", titleWidth: NEAppLanguageUtil.getCurrentLanguage() == .english ? 76 : 64)
             }
@@ -500,6 +625,9 @@ struct MineView: View {
                 if let loaded = users?.first {
                     user = loaded
                     NEFriendUserCache.shared.updateFriendInfo(loaded.user)
+                    // 展开态下「我」根页常驻左列，不会因本页保存而收到 onAppear；
+                    // 用最新资料通知根页刷新头像/昵称。
+                    NotificationCenter.default.post(name: .demoMineUserProfileDidChange, object: loaded)
                 }
             }
         }
@@ -543,6 +671,8 @@ struct MineView: View {
                             }
                         }
                     case .cancelled:
+                        isSavingAvatar = false
+                    @unknown default:
                         isSavingAvatar = false
                     }
                 case .failure:
@@ -751,15 +881,10 @@ private struct ProfileTextEditView: View {
     var body: some View {
         DemoNavigationPage(
             title: editType.title,
-            trailingWidth: DemoSettingStyle.navigationTextButtonWidth(localizable("complete"))
+            trailingWidth: DemoSettingStyle.navigationTextButtonWidth(localizable("complete")),
+            trailingAction: .init(title: localizable("complete"),
+                foregroundColor: DemoSettingStyle.profileEditActionColor, perform: save)
         ) {
-            DemoNavigationTextButton(
-                title: localizable("complete"),
-                foregroundColor: DemoSettingStyle.profileEditActionColor
-            ) {
-                save()
-            }
-        } content: {
             VStack(spacing: 0) {
                 textField
                     .padding(.horizontal, environment.themeMode == .normal ? 20 : 0)
@@ -863,53 +988,53 @@ private struct ProfileTextEditView: View {
 }
 
 private struct BirthdayPickerSheet: View {
-    @State private var selectedDate: Date
+    @Binding var selectedDate: Date
     let mode: ThemeMode
     let onCancel: () -> Void
     let onConfirm: (String) -> Void
+    @Environment(\.neAdaptiveNavigationContext) private var navigationContext
     private let actionBarHeight: CGFloat = 44
     private let actionButtonWidth: CGFloat = 45
 
-    init(initialBirthday: String?,
-         mode: ThemeMode,
-         onCancel: @escaping () -> Void,
-         onConfirm: @escaping (String) -> Void) {
-        self.mode = mode
-        self.onCancel = onCancel
-        self.onConfirm = onConfirm
-        let formatter = Self.formatter
-        let date = initialBirthday.flatMap { formatter.date(from: $0) } ?? Date()
-        _selectedDate = State(initialValue: date)
-    }
-
     var body: some View {
+        // 只忽略底部安全区：横向必须留在内容列内，否则按钮会画到右侧侧栏下面。
         ZStack(alignment: .bottom) {
-            Color.black.opacity(0.25)
-                .ignoresSafeArea()
-                .onTapGesture(perform: onCancel)
+            // 列内覆盖由 NEAdaptiveColumnOverlay 统一画遮罩；页面内 legacy 路径
+            // 保留自己的半透明背景。
+            if navigationContext == nil {
+                Color.black.opacity(0.25)
+                    .ignoresSafeArea(edges: .bottom)
+                    .onTapGesture(perform: onCancel)
+            }
 
             VStack(spacing: -10) {
-                HStack {
-                    Button(localizable("cancel")) {
-                        onCancel()
-                    }
-                    .font(.system(size: 14))
-                    .foregroundColor(DemoSettingStyle.themeColor(mode))
-                    .frame(width: actionButtonWidth, height: actionBarHeight, alignment: .leading)
-                    .buttonStyle(.plain)
+                // 与 Swift 一致：自适应下「取消/确定」投影到侧栏，页内不再显示这两个按钮。
+                if navigationContext == nil {
+                    HStack {
+                        Button(localizable("cancel")) {
+                            onCancel()
+                        }
+                        .font(.system(size: 14))
+                        .foregroundColor(DemoSettingStyle.themeColor(mode))
+                        .frame(width: actionButtonWidth, height: actionBarHeight, alignment: .leading)
+                        .buttonStyle(.plain)
 
+                        Spacer()
+
+                        Button(localizable("ok")) {
+                            onConfirm(Self.formatter.string(from: selectedDate))
+                        }
+                        .font(.system(size: 14))
+                        .foregroundColor(DemoSettingStyle.themeColor(mode))
+                        .frame(width: actionButtonWidth, height: actionBarHeight, alignment: .trailing)
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 15)
+                    .frame(height: actionBarHeight)
+                } else {
                     Spacer()
-
-                    Button(localizable("ok")) {
-                        onConfirm(Self.formatter.string(from: selectedDate))
-                    }
-                    .font(.system(size: 14))
-                    .foregroundColor(DemoSettingStyle.themeColor(mode))
-                    .frame(width: actionButtonWidth, height: actionBarHeight, alignment: .trailing)
-                    .buttonStyle(.plain)
+                        .frame(height: actionBarHeight)
                 }
-                .padding(.horizontal, 15)
-                .frame(height: actionBarHeight)
 
                 Rectangle()
                     .fill(Color(hex: 0xDBE0E8))
@@ -926,7 +1051,7 @@ private struct BirthdayPickerSheet: View {
             .background(Color.white)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-        .ignoresSafeArea()
+        .ignoresSafeArea(edges: .bottom)
     }
 
     private static let formatter: DateFormatter = {
@@ -958,17 +1083,18 @@ struct DemoAvatarView: View {
 struct DemoSettingsView: View {
     @EnvironmentObject private var environment: AppEnvironment
     @State private var showLogoutConfirm = false
+    @State private var showDeleteConfirm = false
 
     var body: some View {
         DemoNavigationPage(title: localizable("setting")) {
             ScrollView {
                 VStack(spacing: 0) {
                     DemoSettingSection {
-                        NavigationLink(destination: MessageReminderView().demoHidesTabBar()) {
+                        NavigationLink(destination: MessageReminderView().demoHidesTabBar().demoAdaptiveMineChildPage()) {
                             DemoSettingRow(title: localizable("message_remind"), iconName: nil)
                         }
                         DemoDivider()
-                        NavigationLink(destination: StyleSelectionView().demoHidesTabBar()) {
+                        NavigationLink(destination: StyleSelectionView().demoHidesTabBar().demoAdaptiveMineChildPage()) {
                             DemoSettingRow(title: localizable("style_selection"), iconName: nil)
                         }
                     }
@@ -980,20 +1106,21 @@ struct DemoSettingsView: View {
                     }
 
                     DemoSettingSection {
-                        NavigationLink(destination: GlobalConfigView().demoHidesTabBar()) {
+                        NavigationLink(destination: GlobalConfigView().demoHidesTabBar().demoAdaptiveMineChildPage()) {
                             DemoSettingRow(title: localizable("global_config"), iconName: nil)
                         }
                         DemoDivider()
-                        NavigationLink(destination: PrivateCloudConfigView().demoHidesTabBar()) {
+                        NavigationLink(destination: PrivateCloudConfigView().demoHidesTabBar().demoAdaptiveMineChildPage()) {
                             DemoSettingRow(title: localizable("private_cloud_config"), iconName: nil)
                         }
                         DemoDivider()
-                        NavigationLink(destination: PushConfigView().demoHidesTabBar()) {
+                        NavigationLink(destination: PushConfigView().demoHidesTabBar().demoAdaptiveMineChildPage()) {
                             DemoSettingRow(title: localizable("push_config"), iconName: nil)
                         }
                         DemoDivider()
-                        NavigationLink(destination: LanguageSelectionView().demoHidesTabBar()) {
-                            DemoSettingRow(title: localizable("app_language"), iconName: nil, detail: currentLanguageText())
+                        NavigationLink(destination: LanguageSelectionView().demoHidesTabBar().demoAdaptiveMineChildPage()) {
+                            // 对齐 Swift：语言行只显示箭头，不带当前语言值。
+                            DemoSettingRow(title: localizable("app_language"), iconName: nil)
                         }
                     }
 
@@ -1011,6 +1138,15 @@ struct DemoSettingsView: View {
                     .padding(.horizontal, environment.themeMode == .normal ? 20 : 0)
                     .padding(.top, 24)
 
+                    Button {
+                        showDeleteConfirm = true
+                    } label: {
+                        Text(localizable("account_Cancellation"))
+                            .font(.system(size: 12))
+                            .foregroundColor(NEUIKitSwiftUIStyle.ColorToken.lightText)
+                            .frame(height: 34)
+                    }
+                    .padding(.top, 18)
                 }
                 .padding(.bottom, 28)
             }
@@ -1020,6 +1156,12 @@ struct DemoSettingsView: View {
         .alert(localizable("want_to_logout"), isPresented: $showLogoutConfirm) {
             Button(localizable("cancel"), role: .cancel) {}
             Button(localizable("ok")) {
+                logout()
+            }
+        }
+        .alert(localizable("want_to_delete_account"), isPresented: $showDeleteConfirm) {
+            Button(localizable("cancel"), role: .cancel) {}
+            Button(localizable("account_Cancellation"), role: .destructive) {
                 logout()
             }
         }
@@ -1320,16 +1462,15 @@ struct LanguageSelectionView: View {
         let actionTitle = environment.themeMode == .normal ? localizable("save") : localizable("complete")
         DemoNavigationPage(
             title: localizable("app_language"),
-            trailingWidth: DemoSettingStyle.navigationTextButtonWidth(actionTitle)
-        ) {
-            DemoNavigationTextButton(title: actionTitle) {
+            trailingWidth: DemoSettingStyle.navigationTextButtonWidth(actionTitle),
+            trailingAction: .init(title: actionTitle, perform: {
                 NEAppLanguageUtil.setCurrentLanguage(selectedLanguage)
                 AppBootstrap.syncSwiftUIModuleLanguage()
                 environment.languageRevision += 1
                 NotificationCenter.default.post(name: NENotificationName.changeLanguage, object: nil)
                 dismiss()
-            }
-        } content: {
+            })
+        ) {
             ScrollView {
                 DemoSettingSection {
                     languageRow(.chinese, title: localizable("app_language_zh"))
@@ -1362,110 +1503,6 @@ struct LanguageSelectionView: View {
     }
 }
 
-struct TranslationSettingsView: View {
-    @EnvironmentObject private var environment: AppEnvironment
-    @State private var autoTranslation = IMKitConfigCenter.shared.autoTranslationEnableTime > 0
-
-    var body: some View {
-        DemoNavigationPage(title: localizable("translation_setting")) {
-            ScrollView {
-                DemoSettingSection {
-                    NavigationLink(destination: TranslationLanguageSelectionView().demoHidesTabBar()) {
-                        DemoSettingRow(
-                            title: localizable("translation_target_language"),
-                            iconName: nil,
-                            detail: translationLanguageName(IMKitConfigCenter.shared.translationTargetLanguage)
-                        )
-                    }
-                    DemoDivider()
-                    DemoSwitchRow(title: localizable("auto_translation"), isOn: $autoTranslation) { value in
-                        if value {
-                            let now = Date().timeIntervalSince1970
-                            IMKitConfigCenter.shared.autoTranslationEnableTime = now
-                            UserDefaults.standard.set(now, forKey: "autoTranslationEnableTime")
-                        } else {
-                            IMKitConfigCenter.shared.autoTranslationEnableTime = 0
-                            UserDefaults.standard.set(0.0, forKey: "autoTranslationEnableTime")
-                        }
-                    }
-                }
-            }
-            .background(DemoSettingStyle.pageBackground(environment.themeMode).ignoresSafeArea())
-        }
-    }
-}
-
-struct TranslationLanguageSelectionView: View {
-    @EnvironmentObject private var environment: AppEnvironment
-    @Environment(\.dismiss) private var dismiss
-    @State private var selectedCode = IMKitConfigCenter.shared.translationTargetLanguage
-
-    var body: some View {
-        let actionTitle = localizable("save")
-        DemoNavigationPage(
-            title: localizable("translation_target_language"),
-            trailingWidth: DemoSettingStyle.navigationTextButtonWidth(actionTitle)
-        ) {
-            DemoNavigationTextButton(title: actionTitle) {
-                IMKitConfigCenter.shared.translationTargetLanguage = selectedCode
-                UserDefaults.standard.set(selectedCode, forKey: "translationTargetLanguage")
-                dismiss()
-            }
-        } content: {
-            ScrollView {
-                DemoSettingSection {
-                    ForEach(Array(Self.languages.enumerated()), id: \.offset) { index, language in
-                        Button {
-                            selectedCode = language.code
-                        } label: {
-                            HStack {
-                                Text(localizable(language.key))
-                                    .font(.system(size: 16))
-                                    .foregroundColor(DemoSettingStyle.titleColor(environment.themeMode))
-                                Spacer()
-                                if selectedCode == language.code {
-                                    Image(systemName: "checkmark")
-                                        .foregroundColor(DemoSettingStyle.themeColor(environment.themeMode))
-                                }
-                            }
-                            .frame(height: 52)
-                            .padding(.horizontal, 20)
-                        }
-                        .buttonStyle(.plain)
-                        if index < Self.languages.count - 1 {
-                            DemoDivider()
-                        }
-                    }
-                }
-            }
-            .background(DemoSettingStyle.pageBackground(environment.themeMode).ignoresSafeArea())
-        }
-    }
-
-    static let languages: [(code: String, key: String)] = [
-        ("zh-CHS", "lang_zh_chs"),
-        ("zh-CHT", "lang_zh_cht"),
-        ("en", "lang_en"),
-        ("ja", "lang_ja"),
-        ("ko", "lang_ko"),
-        ("fr", "lang_fr"),
-        ("de", "lang_de"),
-        ("es", "lang_es"),
-        ("it", "lang_it"),
-        ("ru", "lang_ru"),
-        ("pt", "lang_pt"),
-        ("ar", "lang_ar"),
-        ("th", "lang_th"),
-        ("vi", "lang_vi"),
-        ("id", "lang_id"),
-    ]
-}
-
-private func translationLanguageName(_ code: String) -> String {
-    let key = TranslationLanguageSelectionView.languages.first(where: { $0.code == code })?.key
-    return key.map(localizable) ?? code
-}
-
 struct GlobalConfigView: View {
     @EnvironmentObject private var environment: AppEnvironment
     @State private var useSystemNav = UserDefaults.standard.bool(forKey: "useSystemNav")
@@ -1491,12 +1528,11 @@ struct GlobalConfigView: View {
         let actionTitle = localizable("save")
         DemoNavigationPage(
             title: localizable("global_config"),
-            trailingWidth: DemoSettingStyle.navigationTextButtonWidth(actionTitle)
-        ) {
-            DemoNavigationTextButton(title: actionTitle) {
+            trailingWidth: DemoSettingStyle.navigationTextButtonWidth(actionTitle),
+            trailingAction: .init(title: actionTitle, perform: {
                 save()
-            }
-        } content: {
+            })
+        ) {
             ScrollView {
                 VStack(spacing: 0) {
                     Text(localizable("tap_save_to_apply"))
@@ -1506,38 +1542,44 @@ struct GlobalConfigView: View {
                         .frame(height: 32)
 
                     DemoSettingSection {
-                        configSwitch(localizable("use_system_nav"), $useSystemNav) { UserDefaults.standard.set($0, forKey: "useSystemNav") }
-                        DemoDivider()
-                        configSwitch(localizable("show_team"), $enableTeam) { IMKitConfigCenter.shared.enableTeam = $0 }
-                        DemoDivider()
-                        configSwitch(localizable("team_join_auth"), $enableTeamJoin) { IMKitConfigCenter.shared.enableTeamJoinAgreeModelAuth = $0 }
-                        DemoDivider()
-                        configSwitch(localizable("show_collection"), $enableCollection) { IMKitConfigCenter.shared.enableCollectionMessage = $0 }
-                        DemoDivider()
-                        configSwitch(localizable("show_pin"), $enablePin) { IMKitConfigCenter.shared.enablePinMessage = $0 }
-                        DemoDivider()
-                        configSwitch(localizable("show_top"), $enableTop) { IMKitConfigCenter.shared.enableTopMessage = $0 }
-                        DemoDivider()
-                        configSwitch(localizable("show_online_status"), $enableOnline) { IMKitConfigCenter.shared.enableOnlineStatus = $0 }
-                        DemoDivider()
-                        configSwitch(localizable("insert_revoke_tip"), $enableRevokeTip) { IMKitConfigCenter.shared.enableInsertLocalMsgWhenRevoke = $0 }
-                        DemoDivider()
-                        configSwitch(localizable("cloud_message_search"), $enableCloudSearch) {
-                            IMKitConfigCenter.shared.enableCloudMessageSearch = $0
-                            UserDefaults.standard.set($0, forKey: keyEnableCloudMessageSearch)
+                        Group {
+                            configSwitch(localizable("use_system_nav"), $useSystemNav) { UserDefaults.standard.set($0, forKey: "useSystemNav") }
+                            DemoDivider()
+                            configSwitch(localizable("show_team"), $enableTeam) { IMKitConfigCenter.shared.enableTeam = $0 }
+                            DemoDivider()
+                            configSwitch(localizable("team_join_auth"), $enableTeamJoin) { IMKitConfigCenter.shared.enableTeamJoinAgreeModelAuth = $0 }
+                            DemoDivider()
+                            configSwitch(localizable("show_collection"), $enableCollection) { IMKitConfigCenter.shared.enableCollectionMessage = $0 }
+                            DemoDivider()
+                            configSwitch(localizable("show_pin"), $enablePin) { IMKitConfigCenter.shared.enablePinMessage = $0 }
+                            DemoDivider()
                         }
-                        DemoDivider()
-                        configSwitch(localizable("only_friend_call"), $enableOnlyFriendCall) { IMKitConfigCenter.shared.enableOnlyFriendCall = $0 }
-                        DemoDivider()
-                        configSwitch(localizable("dismiss_team_delete_conversation"), $enableDismissTeamDelete) { IMKitConfigCenter.shared.enableDismissTeamDeleteConversation = $0 }
-                        DemoDivider()
-                        configSwitch(localizable("enable_ai_user"), $enableAIUser) { IMKitConfigCenter.shared.enableAIUser = $0 }
-                        DemoDivider()
-                        configSwitch(localizable("ai_stream_message"), $enableAIStream) { IMKitConfigCenter.shared.enableAIStream = $0 }
-                        DemoDivider()
-                        configSwitch(localizable("rich_text_message"), $enableRichText) { IMKitConfigCenter.shared.enableRichTextMessage = $0 }
-                        DemoDivider()
-                        configSwitch(localizable("anti_spam_tip"), $enableAntiSpam) { IMKitConfigCenter.shared.enableAntiSpamTipMessage = $0 }
+                        Group {
+                            configSwitch(localizable("show_top"), $enableTop) { IMKitConfigCenter.shared.enableTopMessage = $0 }
+                            DemoDivider()
+                            configSwitch(localizable("show_online_status"), $enableOnline) { IMKitConfigCenter.shared.enableOnlineStatus = $0 }
+                            DemoDivider()
+                            configSwitch(localizable("insert_revoke_tip"), $enableRevokeTip) { IMKitConfigCenter.shared.enableInsertLocalMsgWhenRevoke = $0 }
+                            DemoDivider()
+                            configSwitch(localizable("cloud_message_search"), $enableCloudSearch) {
+                                IMKitConfigCenter.shared.enableCloudMessageSearch = $0
+                                UserDefaults.standard.set($0, forKey: keyEnableCloudMessageSearch)
+                            }
+                            DemoDivider()
+                            configSwitch(localizable("only_friend_call"), $enableOnlyFriendCall) { IMKitConfigCenter.shared.enableOnlyFriendCall = $0 }
+                            DemoDivider()
+                        }
+                        Group {
+                            configSwitch(localizable("dismiss_team_delete_conversation"), $enableDismissTeamDelete) { IMKitConfigCenter.shared.enableDismissTeamDeleteConversation = $0 }
+                            DemoDivider()
+                            configSwitch(localizable("enable_ai_user"), $enableAIUser) { IMKitConfigCenter.shared.enableAIUser = $0 }
+                            DemoDivider()
+                            configSwitch(localizable("ai_stream_message"), $enableAIStream) { IMKitConfigCenter.shared.enableAIStream = $0 }
+                            DemoDivider()
+                            configSwitch(localizable("rich_text_message"), $enableRichText) { IMKitConfigCenter.shared.enableRichTextMessage = $0 }
+                            DemoDivider()
+                            configSwitch(localizable("anti_spam_tip"), $enableAntiSpam) { IMKitConfigCenter.shared.enableAntiSpamTipMessage = $0 }
+                        }
                     }
 
                     DemoSettingSection {
@@ -1759,22 +1801,26 @@ struct PrivateCloudConfigView: View {
             DemoSettingSection(topPadding: 10) {
                 configModeRow
                 if parseMode == .manual {
-                    DemoDivider()
-                    textRow("AppKey", text: binding(\.appKey))
-                    DemoDivider()
-                    textRow("Module", text: binding(\.module))
-                    DemoDivider()
-                    textRow(localizable("link_address"), text: binding(\.linkAddress))
-                    DemoDivider()
-                    textRow(localizable("lbs_address"), text: binding(\.lbsAddress))
-                    DemoDivider()
-                    textRow(localizable("nos_lbs_address"), text: binding(\.nosLbsAddress))
-                    DemoDivider()
-                    textRow(localizable("nos_upload_address"), text: binding(\.nosUploadAddress))
-                    DemoDivider()
-                    textRow(localizable("nos_download_address"), text: binding(\.nosDownloadAddress))
-                    DemoDivider()
-                    textRow(localizable("nos_upload_host"), text: binding(\.nosUploadHost))
+                    Group {
+                        DemoDivider()
+                        textRow("AppKey", text: binding(\.appKey))
+                        DemoDivider()
+                        textRow("Module", text: binding(\.module))
+                        DemoDivider()
+                        textRow(localizable("link_address"), text: binding(\.linkAddress))
+                        DemoDivider()
+                        textRow(localizable("lbs_address"), text: binding(\.lbsAddress))
+                    }
+                    Group {
+                        DemoDivider()
+                        textRow(localizable("nos_lbs_address"), text: binding(\.nosLbsAddress))
+                        DemoDivider()
+                        textRow(localizable("nos_upload_address"), text: binding(\.nosUploadAddress))
+                        DemoDivider()
+                        textRow(localizable("nos_download_address"), text: binding(\.nosDownloadAddress))
+                        DemoDivider()
+                        textRow(localizable("nos_upload_host"), text: binding(\.nosUploadHost))
+                    }
                 } else {
                     DemoDivider()
                     autoParseTextRow
@@ -1787,11 +1833,6 @@ struct PrivateCloudConfigView: View {
         .onAppear {
             parseMode = .auto
         }
-        .neCommonConfirmationDialog(
-            parseModeDialogState,
-            onAction: handleParseModeDialogAction,
-            onDismiss: { showParseModeSheet = false }
-        )
     }
 
     private var enableBinding: Binding<Bool> {
@@ -1803,7 +1844,7 @@ struct PrivateCloudConfigView: View {
 
     private var configModeRow: some View {
         Button {
-            showParseModeSheet = true
+            presentParseModeSheet()
         } label: {
             HStack(spacing: 12) {
                 Text(localizable("config_method"))
@@ -1847,20 +1888,18 @@ struct PrivateCloudConfigView: View {
         )
     }
 
-    private var parseModeDialogState: NECommonDialogState? {
-        guard showParseModeSheet else {
-            return nil
-        }
-        return NECommonDialogState(
-            id: "privateCloudParseMode",
-            title: "",
-            showsTitle: false,
-            presentationStyle: .actionSheet,
-            actions: [
-                NECommonDialogAction(id: "auto", title: localizable("auto_parse_config")),
-                NECommonDialogAction(id: "manual", title: localizable("manual_config")),
-                NECommonDialogAction(id: "cancel", title: localizable("cancel"), role: .cancel),
-            ]
+    /// 与 Swift 的 `showActionSheet` 一致：系统 action sheet，避免宽窗口下
+    /// SwiftUI confirmationDialog 变成位置错误的 popover。
+    private func presentParseModeSheet() {
+        let actions = [
+            NECommonDialogAction(id: "auto", title: localizable("auto_parse_config")),
+            NECommonDialogAction(id: "manual", title: localizable("manual_config")),
+            NECommonDialogAction(id: "cancel", title: localizable("cancel"), role: .cancel),
+        ]
+        NECommonSystemActionSheet.present(
+            actions: actions,
+            onSelect: { handleParseModeDialogAction($0) },
+            onCancel: { showParseModeSheet = false }
         )
     }
 
@@ -1904,20 +1943,24 @@ struct PushConfigView: View {
             DemoSettingSection(topPadding: 10) {
                 configModeRow
                 if parseMode == .manual {
-                    DemoDivider()
-                    DemoSwitchRow(title: localizable("push_enabled_desc"), isOn: binding(\.pushEnabled)) { _ in }
-                    DemoDivider()
-                    DemoSwitchRow(title: localizable("push_nick_enabled_desc"), isOn: binding(\.pushNickEnabled)) { _ in }
-                    DemoDivider()
-                    textRow("pushContent", text: binding(\.pushContent), placeholder: localizable("push_content_placeholder"))
-                    DemoDivider()
-                    textRow("pushPayload", text: binding(\.pushPayload), placeholder: localizable("push_payload_placeholder"))
-                    DemoDivider()
-                    DemoSwitchRow(title: localizable("force_push_desc"), isOn: binding(\.forcePush)) { _ in }
-                    DemoDivider()
-                    textRow("forcePushContent", text: binding(\.forcePushContent), placeholder: localizable("force_push_content_placeholder"))
-                    DemoDivider()
-                    textRow("forcePushAccountIds", text: binding(\.forcePushAccountIds), placeholder: localizable("force_push_accounts_placeholder"))
+                    Group {
+                        DemoDivider()
+                        DemoSwitchRow(title: localizable("push_enabled_desc"), isOn: binding(\.pushEnabled)) { _ in }
+                        DemoDivider()
+                        DemoSwitchRow(title: localizable("push_nick_enabled_desc"), isOn: binding(\.pushNickEnabled)) { _ in }
+                        DemoDivider()
+                        textRow("pushContent", text: binding(\.pushContent), placeholder: localizable("push_content_placeholder"))
+                        DemoDivider()
+                        textRow("pushPayload", text: binding(\.pushPayload), placeholder: localizable("push_payload_placeholder"))
+                    }
+                    Group {
+                        DemoDivider()
+                        DemoSwitchRow(title: localizable("force_push_desc"), isOn: binding(\.forcePush)) { _ in }
+                        DemoDivider()
+                        textRow("forcePushContent", text: binding(\.forcePushContent), placeholder: localizable("force_push_content_placeholder"))
+                        DemoDivider()
+                        textRow("forcePushAccountIds", text: binding(\.forcePushAccountIds), placeholder: localizable("force_push_accounts_placeholder"))
+                    }
                 } else {
                     DemoDivider()
                     autoParseTextRow
@@ -1930,16 +1973,11 @@ struct PushConfigView: View {
         .onAppear {
             parseMode = .auto
         }
-        .neCommonConfirmationDialog(
-            parseModeDialogState,
-            onAction: handleParseModeDialogAction,
-            onDismiss: { showParseModeSheet = false }
-        )
     }
 
     private var configModeRow: some View {
         Button {
-            showParseModeSheet = true
+            presentParseModeSheet()
         } label: {
             HStack(spacing: 12) {
                 Text(localizable("config_method"))
@@ -1983,20 +2021,18 @@ struct PushConfigView: View {
         )
     }
 
-    private var parseModeDialogState: NECommonDialogState? {
-        guard showParseModeSheet else {
-            return nil
-        }
-        return NECommonDialogState(
-            id: "pushParseMode",
-            title: "",
-            showsTitle: false,
-            presentationStyle: .actionSheet,
-            actions: [
-                NECommonDialogAction(id: "auto", title: localizable("auto_parse_config")),
-                NECommonDialogAction(id: "manual", title: localizable("manual_config")),
-                NECommonDialogAction(id: "cancel", title: localizable("cancel"), role: .cancel),
-            ]
+    /// 与 Swift 的 `showActionSheet` 一致：系统 action sheet，避免宽窗口下
+    /// SwiftUI confirmationDialog 变成位置错误的 popover。
+    private func presentParseModeSheet() {
+        let actions = [
+            NECommonDialogAction(id: "auto", title: localizable("auto_parse_config")),
+            NECommonDialogAction(id: "manual", title: localizable("manual_config")),
+            NECommonDialogAction(id: "cancel", title: localizable("cancel"), role: .cancel),
+        ]
+        NECommonSystemActionSheet.present(
+            actions: actions,
+            onSelect: { handleParseModeDialogAction($0) },
+            onCancel: { showParseModeSheet = false }
         )
     }
 
@@ -2108,15 +2144,14 @@ private struct DemoFormPage<Content: View>: View {
         let actionTitle = localizable("save")
         DemoNavigationPage(
             title: title,
-            trailingWidth: DemoSettingStyle.navigationTextButtonWidth(actionTitle)
-        ) {
-            DemoNavigationTextButton(title: actionTitle) {
+            trailingWidth: DemoSettingStyle.navigationTextButtonWidth(actionTitle),
+            trailingAction: .init(title: actionTitle, perform: {
                 onSave()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
                     savedToast = false
                 }
-            }
-        } content: {
+            })
+        ) {
             ScrollView {
                 VStack(spacing: 0) {
                     content()
@@ -2141,6 +2176,11 @@ private struct DemoFormPage<Content: View>: View {
 }
 
 struct AboutYunxinView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.neCommonLocalBackAction) private var localBackAction
+    @Environment(\.neChatChildRouteBackAction) private var chatRouteBackAction
+    @Environment(\.neAdaptiveNavigationContext) private var navigationContext
+    @Environment(\.neAdaptiveViewport) private var viewport
     @EnvironmentObject private var environment: AppEnvironment
 
     private static let productIntroductionURL = URL(string: "https://netease.im/m/")!
@@ -2159,50 +2199,84 @@ struct AboutYunxinView: View {
     }
 
     var body: some View {
-        DemoNavigationPage(title: localizable("about_yunxin")) {
-            VStack(spacing: 16) {
-                Spacer().frame(height: 28)
-                ExampleAssetIcon(name: "yunxin_logo", size: 72)
-                Text(localizable("brand_des"))
-                    .font(.system(size: 20))
-                    .foregroundColor(DemoSettingStyle.titleColor(environment.themeMode))
-                DemoSettingSection {
-                    DemoSettingRow(
-                        title: localizable("version"),
-                        iconName: nil,
-                        detail: appVersionText,
-                        showChevron: false
-                    )
-                    DemoDivider()
-                    DemoSettingRow(
-                        title: localizable("im_version"),
-                        iconName: nil,
-                        detail: imVersionText,
-                        showChevron: false
-                    )
-                    DemoDivider()
-                    NavigationLink {
-                        DemoWebPageView(
-                            title: localizable("product_intro"),
-                            url: Self.productIntroductionURL
-                        )
-                        .demoHidesTabBar()
-                    } label: {
-                        DemoSettingRow(
-                            title: localizable("product_intro"),
-                            iconName: nil
-                        )
-                    }
-                    .buttonStyle(.plain)
-                }
-                Spacer()
-                ExampleAssetIcon(name: "copy_right")
-                    .frame(width: 210, height: 20)
-                    .padding(.bottom, 24)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(DemoSettingStyle.pageBackground(environment.themeMode).ignoresSafeArea())
+        if viewport != nil {
+            // 对齐 Swift 10.9.78：自适应关于页没有页内标题栏，返回走侧栏。
+            content
+                .navigationBarBackButtonHidden(true)
+                .toolbar(.hidden, for: .navigationBar)
+                .neAdaptiveNavigationPage(navigationContext)
+                .neAdaptiveNavigationDescriptor(adaptiveDescriptor)
+        } else {
+            DemoNavigationPage(title: "", background: .white) { content }
         }
+    }
+
+    private var adaptiveDescriptor: NEAdaptiveNavigationDescriptor? {
+        guard let context = navigationContext else { return nil }
+        return NEAdaptiveNavigationDescriptor(
+            ownerID: "aboutYunxin",
+            context: context,
+            title: "",
+            back: NEAdaptiveNavigationAction(
+                label: NECommonNavigationAction(id: "back", title: ""),
+                perform: performBack)
+        )
+    }
+
+    private func performBack() {
+        if let localBackAction {
+            localBackAction()
+        } else if let chatRouteBackAction {
+            chatRouteBackAction()
+        } else {
+            dismiss()
+        }
+    }
+
+    private var content: some View {
+        VStack(spacing: 0) {
+            ExampleAssetIcon(name: "yunxin_logo", size: 72)
+                .frame(width: 72, height: 53)
+                .padding(.top, 20)
+            Text(localizable("brand_des"))
+                .font(.system(size: 20))
+                .foregroundColor(DemoSettingStyle.titleColor(environment.themeMode))
+                .padding(.top, 10)
+            VStack(spacing: 0) {
+                DemoSettingRow(
+                    title: localizable("version"),
+                    iconName: nil,
+                    detail: appVersionText,
+                    showChevron: false
+                )
+                DemoDivider()
+                DemoSettingRow(
+                    title: localizable("im_version"),
+                    iconName: nil,
+                    detail: imVersionText,
+                    showChevron: false
+                )
+                DemoDivider()
+                NavigationLink {
+                    DemoWebPageView(
+                        title: localizable("product_intro"),
+                        url: Self.productIntroductionURL
+                    )
+                    .demoHidesTabBar().demoAdaptiveMineChildPage()
+                } label: {
+                    DemoSettingRow(
+                        title: localizable("product_intro"),
+                        iconName: nil
+                    )
+                }
+                .buttonStyle(.plain)
+                DemoDivider()
+            }
+            .padding(.top, 12)
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.white.ignoresSafeArea())
     }
 }
 
@@ -2287,3 +2361,27 @@ struct MineView_Previews: PreviewProvider {
     }
 }
 #endif
+
+@MainActor
+extension View {
+    func demoAdaptiveMineChildPage() -> some View {
+        modifier(DemoAdaptiveMineChildPageModifier())
+    }
+}
+
+@MainActor
+private struct DemoAdaptiveMineChildPageModifier: ViewModifier {
+    @Environment(\.neAdaptiveNavigationContext) private var parentContext
+    @Environment(\.neAdaptivePageLifecycleScope) private var flowScope
+
+    func body(content: Content) -> some View {
+        var child = parentContext
+        child?.depth += 1
+        // The parent page's mounted projection becomes false after a push.
+        // Visibility belongs to the retained flow and this child's own mount.
+        if let flowScope { child?.isPresented = flowScope.isPresented }
+        return content
+            .neAdaptiveNavigationPage(child)
+            .environment(\.neCommonLocalBackAction, nil)
+    }
+}

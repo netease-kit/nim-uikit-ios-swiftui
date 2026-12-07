@@ -2,15 +2,19 @@
 // Use of this source code is governed by a MIT license that can be
 // found in the LICENSE file.
 
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import NEChatKit
 import NEChatUIKitSwiftUI
 import SwiftUI
 
 public struct BlackListView: View {
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.neCommonLocalBackAction) private var localBackAction
+  @Environment(\.neAdaptiveNavigationContext) private var navigationContext
+  @Environment(\.neAdaptivePageSourceActions) private var sourceActions
   @StateObject private var viewModel: BlackListViewModel
   @State private var isSelectionPresented = false
+  @State private var lifecycleID = UUID()
   private let token: ContactThemeToken
 
   public init(viewModel: BlackListViewModel,
@@ -24,7 +28,12 @@ public struct BlackListView: View {
       ContactSubpageHeaderView(
         title: NEContactUIKitSwiftUIBundle.localized("blacklist", value: "Blocklist"),
         token: token,
-        onBack: { dismiss() }
+        onBack: { if let localBackAction { localBackAction() } else { dismiss() } },
+        adaptiveActions: [.init(label: .init(id: "blocklist.add",
+          title: NEContactUIKitSwiftUIBundle.localized("add_blackList", value: "Block"),
+          imageName: "add_black", imageBundle: NEContactUIKitSwiftUIBundle.bundle,
+          imageSize: CGSize(width: 18, height: 18),
+          preservesImageColors: true), perform: openSelection)]
       ) {
         addButton
       }
@@ -33,7 +42,10 @@ public struct BlackListView: View {
     .background(token.pageBackground)
     .navigationBarBackButtonHidden(true)
     .toolbar(.hidden, for: .navigationBar)
-    .onAppear { viewModel.onAppear() }
+    .neAdaptivePageLifecycle(onAppear: { viewModel.onAppear() }, onDisappear: {})
+    .neAdaptivePageLifecycleScope(sourceActions == nil ? nil : activeNavigationContext.map {
+      .init(occurrenceID: lifecycleID, isPresented: $0.isPresented)
+    })
     .navigationDestination(isPresented: $isSelectionPresented) {
       ContactSelectionView(
         viewModel: ContactSelectionViewModel(context: selectionContext),
@@ -41,6 +53,8 @@ public struct BlackListView: View {
       ) { result in
         viewModel.addSelectedContacts(result)
       }
+      .environment(\.neCommonLocalBackAction, nil)
+      .neAdaptiveNavigationPage(childNavigationContext)
     }
     .onChange(of: viewModel.didFinishAddingSelection) { didFinish in
       guard didFinish else {
@@ -57,12 +71,25 @@ public struct BlackListView: View {
         .padding(.vertical, 9)
         .background(Color.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
+    .neAdaptiveNavigationPage(activeNavigationContext)
+  }
+
+  private var activeNavigationContext: NEAdaptiveNavigationContext? {
+    var context = navigationContext
+    context?.isPresented = navigationContext?.isPresented == true && !isSelectionPresented
+    return context
+  }
+
+  private var childNavigationContext: NEAdaptiveNavigationContext? {
+    var context = navigationContext
+    context?.depth += 1
+    // 子页由自己的 mounted 决定可见性；父页被 push 覆盖后 mounted 会变 false。
+    context?.isPresented = true
+    return context
   }
 
   private var addButton: some View {
-    Button {
-      isSelectionPresented = true
-    } label: {
+    Button(action: openSelection) {
       ContactImageResource(name: "add_black", size: 18)
         .frame(width: 44, height: 44, alignment: .trailing)
     }
@@ -71,6 +98,8 @@ public struct BlackListView: View {
     .accessibilityIdentifier("id.threePoint")
     .accessibilityLabel(NEContactUIKitSwiftUIBundle.localized("add_blackList", value: "Block"))
   }
+
+  private func openSelection() { isSelectionPresented = true }
 
   private var selectionContext: ContactSelectionContext {
     let filterAccountIds = Set(viewModel.rows.compactMap(\.accountId))

@@ -2,7 +2,7 @@
 // Use of this source code is governed by a MIT license that can be
 // found in the LICENSE file.
 
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import SwiftUI
 import UIKit
 
@@ -22,6 +22,7 @@ public struct NEChatLimitedTextField: UIViewRepresentable {
   private let focusResetRevision: Int
   private let onSubmit: (() -> Void)?
   private let onLimitReached: (() -> Void)?
+  private var usesBotSubSessionRenameBehavior = false
 
   public init(text: Binding<String>,
               isFocused: Binding<Bool> = .constant(false),
@@ -31,7 +32,7 @@ public struct NEChatLimitedTextField: UIViewRepresentable {
               textColor: Color = .primary,
               tintColor: Color? = nil,
               keyboardType: UIKeyboardType = .default,
-              returnKeyType: UIReturnKeyType = .done,
+              returnKeyType: UIReturnKeyType = .default,
               clearButtonMode: UITextField.ViewMode = .never,
               accessibilityIdentifier: String? = nil,
               isEnabled: Bool = true,
@@ -55,17 +56,49 @@ public struct NEChatLimitedTextField: UIViewRepresentable {
     self.onLimitReached = onLimitReached
   }
 
+  /// The window-owned rename keeps the original Binding and native edit semantics.
+  init(botSubSessionRenameText text: Binding<String>,
+       isFocused: Binding<Bool>,
+       textColor: Color,
+       onSubmit: @escaping () -> Void) {
+    self.init(
+      text: text,
+      isFocused: isFocused,
+      characterLimit: 20,
+      textColor: textColor,
+      tintColor: Color(uiColor: .systemBlue),
+      clearButtonMode: .whileEditing,
+      accessibilityIdentifier: "botSubSession.rename.input",
+      onSubmit: onSubmit
+    )
+    usesBotSubSessionRenameBehavior = true
+  }
+
   public func makeCoordinator() -> Coordinator {
     Coordinator(parent: self)
   }
 
   public func makeUIView(context: Context) -> UITextField {
-    let textField = UITextField()
+    let textField = NEChatFocusableTextField()
+    textField.rejectsMultilineInsertion = usesBotSubSessionRenameBehavior
     context.coordinator.attach(textField)
+    textField.onDidMoveToWindow = { [weak coordinator = context.coordinator, weak textField] in
+      guard let textField else {
+        return
+      }
+      coordinator?.textFieldDidMoveToWindow(textField)
+    }
     textField.delegate = context.coordinator
     textField.borderStyle = .none
-    textField.autocapitalizationType = .none
-    textField.autocorrectionType = .no
+    if usesBotSubSessionRenameBehavior {
+      textField.leftView = UIView(frame: CGRect(x: 0, y: 0, width: 12, height: 1))
+      textField.leftViewMode = .always
+      textField.rightView = UIView(frame: CGRect(x: 0, y: 0, width: 12, height: 1))
+      textField.rightViewMode = .unlessEditing
+    } else {
+      textField.autocapitalizationType = .none
+      textField.autocorrectionType = .no
+    }
     textField.setContentHuggingPriority(.defaultLow, for: .horizontal)
     textField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     textField.addTarget(
@@ -87,6 +120,7 @@ public struct NEChatLimitedTextField: UIViewRepresentable {
   }
 
   public static func dismantleUIView(_ uiView: UITextField, coordinator: Coordinator) {
+    (uiView as? NEChatFocusableTextField)?.onDidMoveToWindow = nil
     coordinator.detach(uiView)
   }
 
@@ -113,18 +147,20 @@ public struct NEChatLimitedTextField: UIViewRepresentable {
     private var requestedFocus: Bool?
     private weak var mountedTextField: UITextField?
     private var focusUpdateGeneration = 0
+    private var focusRetryCount = 0
     private var lastFocusResetRevision: Int?
     private var normalizationGeneration = 0
     private var lastAcceptedText: String
 
     init(parent: NEChatLimitedTextField) {
       self.parent = parent
-      lastAcceptedText = parent.text
+      lastAcceptedText = parent.usesBotSubSessionRenameBehavior ? "" : parent.text
     }
 
     func attach(_ textField: UITextField) {
       mountedTextField = textField
       requestedFocus = nil
+      focusRetryCount = 0
     }
 
     func detach(_ textField: UITextField) {
@@ -132,7 +168,17 @@ public struct NEChatLimitedTextField: UIViewRepresentable {
         return
       }
       focusUpdateGeneration += 1
+      focusRetryCount = 0
       mountedTextField = nil
+    }
+
+    func textFieldDidMoveToWindow(_ textField: UITextField) {
+      guard mountedTextField === textField, textField.window != nil else {
+        return
+      }
+      requestedFocus = nil
+      focusRetryCount = 0
+      updateFocus(of: textField)
     }
 
     public func textFieldDidBeginEditing(_ textField: UITextField) {
@@ -168,23 +214,41 @@ public struct NEChatLimitedTextField: UIViewRepresentable {
     }
 
     public func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+      if parent.usesBotSubSessionRenameBehavior {
+        guard mountedTextField === textField else { return false }
+        parent.onSubmit?()
+        return true
+      }
       parent.onSubmit?()
       textField.resignFirstResponder()
       return false
     }
 
     public func textFieldShouldClear(_ textField: UITextField) -> Bool {
+      if parent.usesBotSubSessionRenameBehavior {
+        guard mountedTextField === textField else { return false }
+        parent.text = ""
+        return true
+      }
       parent.text = ""
       return true
     }
 
     public func textFieldDidChangeSelection(_ textField: UITextField) {
+      if parent.usesBotSubSessionRenameBehavior { return }
       scheduleNormalization(for: textField)
     }
 
     public func textField(_ textField: UITextField,
                           shouldChangeCharactersIn range: NSRange,
                           replacementString string: String) -> Bool {
+      if parent.usesBotSubSessionRenameBehavior {
+        guard mountedTextField === textField else { return false }
+        let current = textField.text ?? ""
+        guard let swiftRange = Range(range, in: current) else { return true }
+        let next = current.replacingCharacters(in: swiftRange, with: string)
+        return next.count <= 20
+      }
       guard textField.markedTextRange == nil,
             let limit = parent.characterLimit,
             limit >= 0 else {
@@ -214,6 +278,12 @@ public struct NEChatLimitedTextField: UIViewRepresentable {
     }
 
     @objc func textDidChange(_ textField: UITextField) {
+      if parent.usesBotSubSessionRenameBehavior {
+        guard mountedTextField === textField else { return }
+        let value = textField.text ?? ""
+        if parent.text != value { parent.text = value }
+        return
+      }
       scheduleNormalization(for: textField)
     }
 
@@ -263,6 +333,7 @@ public struct NEChatLimitedTextField: UIViewRepresentable {
     }
 
     func acceptCurrentTextIfValid(_ textField: UITextField) {
+      if parent.usesBotSubSessionRenameBehavior { return }
       guard mountedTextField === textField,
             textField.markedTextRange == nil else {
         return
@@ -342,25 +413,73 @@ public struct NEChatLimitedTextField: UIViewRepresentable {
       guard requestedFocus != shouldFocus || textField.isFirstResponder != shouldFocus else {
         return
       }
+      if requestedFocus != shouldFocus {
+        focusRetryCount = 0
+      }
       requestedFocus = shouldFocus
       focusUpdateGeneration += 1
       let generation = focusUpdateGeneration
       DispatchQueue.main.async { [weak self, weak textField] in
-        guard let self,
-              let textField,
-              self.mountedTextField === textField,
-              self.focusUpdateGeneration == generation,
-              self.parent.isEnabled,
-              self.parent.isFocused == shouldFocus else {
-          return
-        }
-        if shouldFocus, !textField.isFirstResponder {
-          textField.becomeFirstResponder()
-        } else if !shouldFocus, textField.isFirstResponder {
-          textField.resignFirstResponder()
-        }
+        self?.applyFocus(shouldFocus, to: textField, generation: generation)
       }
     }
+
+    private func applyFocus(_ shouldFocus: Bool,
+                            to textField: UITextField?,
+                            generation: Int) {
+      guard let textField,
+            mountedTextField === textField,
+            focusUpdateGeneration == generation,
+            parent.isEnabled,
+            parent.isFocused == shouldFocus else {
+        return
+      }
+      if !shouldFocus {
+        focusRetryCount = 0
+        if textField.isFirstResponder {
+          textField.resignFirstResponder()
+        }
+        return
+      }
+      guard !textField.isFirstResponder else {
+        focusRetryCount = 0
+        return
+      }
+      if textField.window != nil, textField.becomeFirstResponder() {
+        focusRetryCount = 0
+        return
+      }
+      guard focusRetryCount < 10 else {
+        return
+      }
+      focusRetryCount += 1
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self, weak textField] in
+        self?.applyFocus(shouldFocus, to: textField, generation: generation)
+      }
+    }
+  }
+}
+
+private final class NEChatFocusableTextField: UITextField {
+  var onDidMoveToWindow: (() -> Void)?
+  var rejectsMultilineInsertion = false
+
+  override func insertText(_ text: String) {
+    if rejectsMultilineInsertion,
+       text != "\n", text.rangeOfCharacter(from: .newlines) != nil { return }
+    super.insertText(text)
+  }
+
+  override func paste(_ sender: Any?) {
+    if rejectsMultilineInsertion,
+       let text = UIPasteboard.general.string,
+       text.rangeOfCharacter(from: .newlines) != nil { return }
+    super.paste(sender)
+  }
+
+  override func didMoveToWindow() {
+    super.didMoveToWindow()
+    onDidMoveToWindow?()
   }
 }
 
@@ -668,8 +787,11 @@ private struct ChatRichTextEditor: UIViewRepresentable {
     textView.font = .systemFont(ofSize: 16)
     textView.textContainerInset = UIEdgeInsets(top: 8, left: 10, bottom: 8, right: 10)
     textView.textContainer.lineFragmentPadding = 0
-    textView.returnKeyType = .send
+    // Swift 版本富文本输入的回车键是「换行」，发送走独立按钮。
+    textView.returnKeyType = .default
     textView.isScrollEnabled = true
+    // 与 Swift 版聊天输入框保持一致的可访问性标识，便于自动化验证输入/键盘状态。
+    textView.accessibilityIdentifier = "id.chatMessageInput"
     textView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     return textView
   }
@@ -729,6 +851,9 @@ private struct ChatRichTextEditor: UIViewRepresentable {
     var pendingLocalSelection: NSRange?
     private var lastRequestedFocus: Bool?
     private var lastFocusResetRevision: Int?
+    /// 收起键盘后 SwiftUI 的状态更新有一次“仍是 true”的旧快照；在这个快照
+    /// 过去前不要重新抢焦点，否则覆盖页第一次点输入框会被聊天框吃掉。
+    private var awaitingFocusReleaseAfterReset = false
 
     init(_ parent: ChatRichTextEditor) {
       self.parent = parent
@@ -746,10 +871,12 @@ private struct ChatRichTextEditor: UIViewRepresentable {
       DispatchQueue.main.async { [weak self, weak textView] in
         guard let self = self,
               let textView = textView,
-              textView.window != nil,
               !textView.isFirstResponder else {
           return
         }
+        // 覆盖页/列重排可能让输入框先离开窗口再回来；只在 window != nil 时清
+        // 焦点会留下“仍聚焦”的旧状态，重新挂载时又把键盘抢回来，覆盖页里
+        // 首次点输入框的内容就会写进聊天框。
         self.parent.isFocused = false
       }
     }
@@ -772,8 +899,8 @@ private struct ChatRichTextEditor: UIViewRepresentable {
       let selection = rawSelection(in: textView)
       pendingLocalText = value
       pendingLocalSelection = selection
-      parent.text = value
       parent.selectedRange = selection
+      parent.text = value
     }
 
     func textViewDidChangeSelection(_ textView: UITextView) {
@@ -797,12 +924,21 @@ private struct ChatRichTextEditor: UIViewRepresentable {
          lastFocusResetRevision != parent.focusResetRevision {
         self.lastFocusResetRevision = parent.focusResetRevision
         lastRequestedFocus = false
+        awaitingFocusReleaseAfterReset = true
         if textView.isFirstResponder {
           textView.resignFirstResponder()
         }
         return
       }
       lastFocusResetRevision = parent.focusResetRevision
+      if awaitingFocusReleaseAfterReset {
+        guard !parent.isFocused else {
+          return
+        }
+        awaitingFocusReleaseAfterReset = false
+        lastRequestedFocus = false
+        return
+      }
       guard parent.isEditable else {
         lastRequestedFocus = false
         if textView.isFirstResponder {
@@ -812,7 +948,12 @@ private struct ChatRichTextEditor: UIViewRepresentable {
       }
       guard let lastRequestedFocus else {
         self.lastRequestedFocus = parent.isFocused
-        if parent.isFocused, !textView.isFirstResponder {
+        // 覆盖页里的另一个输入框已经拿到第一响应者时不要抢回键盘；Swift 版
+        // 在覆盖页呈现前就 endEditing，不存在这个竞争。
+        let otherResponder = NECommonKeyboard.currentFirstResponder()
+        let responderBelongsToAnotherInput = otherResponder != nil
+          && otherResponder !== textView
+        if parent.isFocused, !textView.isFirstResponder, !responderBelongsToAnotherInput {
           textView.becomeFirstResponder()
         }
         return

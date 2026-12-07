@@ -2,7 +2,7 @@
 // Use of this source code is governed by a MIT license that can be
 // found in the LICENSE file.
 
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import SwiftUI
 
 public enum NormalChatThemeToken {
@@ -29,6 +29,7 @@ public enum NormalChatThemeToken {
     // ne_normalTheme: #337EFF
     t.accentColor = NEUIKitSwiftUIStyle.ColorToken.normalTheme
     t.mentionTextColor = NEUIKitSwiftUIStyle.ColorToken.normalTheme
+    t.emotionPanelVerticalOffset = -10
 
     // ne_redText: #E6605C
     t.warningColor = NEUIKitSwiftUIStyle.ColorToken.redText
@@ -74,10 +75,6 @@ public enum NormalChatThemeToken {
     t.mutedInputBackground = Color(hex: 0xE3E4E4)
     // normalSearchMessageCellBg: #F9F9F9
     t.searchResultBackground = Color(hex: 0xF9F9F9)
-    // normalChatTranslationDividerColor: #000000 at 8%
-    t.translationDividerColor = Color.black.opacity(0.08)
-    // normalChatTranslationTagColor: #656A72
-    t.translationTagColor = NEUIKitSwiftUIStyle.ColorToken.teamOwnerText
 
     // chat_file_size: (254, 56)
     t.fileBubbleWidth = 254

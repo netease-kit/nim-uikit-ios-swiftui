@@ -4,7 +4,7 @@
 
 import NEChatKit
 import NEChatUIKitSwiftUI
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import NEContactUIKitSwiftUI
 import NEConversationUIKitSwiftUI
 import NETeamUIKitSwiftUI
@@ -426,6 +426,7 @@ struct LegacyContactSelectionContext: Hashable {
 struct LegacyRouteHostView<Content: View>: View {
     @EnvironmentObject private var environment: AppEnvironment
     @StateObject private var bridge = LegacyRouteBridge.shared
+    @StateObject private var aiRobotRouteStore = AIRobotRouteStore()
     @Binding private var routePath: [LegacyRoute]
     private let isActive: Bool
     private let content: Content
@@ -458,117 +459,30 @@ struct LegacyRouteHostView<Content: View>: View {
 
     @ViewBuilder
     private func destination(for route: LegacyRoute) -> some View {
-        switch route {
-        case .conversationSearch:
-            ConversationSearchView(token: conversationToken) { route in
-                openChatRoute(route)
-            }
-        case let .conversationChat(route):
-            let config = ChatSwiftUIConfigCenter.shared.current()
-            ChatView(
-                viewModel: ChatSessionViewModel(
-                    context: route.context,
-                    config: config
-                ),
-                browserDestination: { url, title in
-                    AnyView(
-                        DemoWebPageView(title: title, url: url)
-                            .demoHidesTabBar()
-                    )
-                }
-            )
-            .id(route.id)
-            .toolbar(.hidden, for: .tabBar)
-        case let .conversationList(mode):
-            ConversationListView(viewModel: ConversationListViewModel(mode: mode ?? currentConversationMode), token: conversationToken)
-        case .forwardSelection:
-            ConversationSearchView(
-                viewModel: ConversationSearchViewModel(showsAllWhenQueryEmpty: true),
-                token: conversationToken
-            ) { route in
-                completeForwardSelection(route)
-            }
-        case .contactList:
-            ContactListView(viewModel: ContactListViewModel(config: currentContactConfig), token: contactToken)
-        case let .contactSelection(context):
-            ContactSelectionView(
-                viewModel: ContactSelectionViewModel(context: context.selectionContext),
-                token: contactToken
-            ) { result in
-                LegacyRouteBridge.contactSelectionParameters(from: result, extraAccountId: context.extraAccountId) { params in
-                    Router.shared.use(ContactSelectedUsersRouter, parameters: params, closure: nil)
-                }
-            }
-        case .contactAddFriend:
-            ContactFindFriendView(token: contactToken)
-        case .contactValidation:
-            ValidationListView(viewModel: ValidationListViewModel(), token: contactToken)
-        case .contactBlackList:
-            BlackListView(viewModel: BlackListViewModel(), token: contactToken)
-        case .contactTeamList:
-            ContactTeamListView(
-                viewModel: ContactTeamListViewModel(),
-                token: contactToken,
-                onOpenTeamChat: { teamId, title in
-                    let conversationId = V2NIMConversationIdUtil.teamConversationId(teamId) ?? teamId
-                    let chatRoute = LegacyConversationChatRoute(
-                        teamId: teamId,
-                        conversationId: conversationId,
-                        title: title
-                    )
-                    let destination = LegacyRoute.conversationChat(chatRoute)
-                    if routePath.last != destination {
-                        routePath.append(destination)
+        DemoLegacyDestinationFactory(
+            environment: environment, aiRobotRouteStore: { aiRobotRouteStore },
+            actions: DemoLegacyDestinationActions(
+                openConversation: openChatRoute,
+                completeForwardSelection: completeForwardSelection,
+                completeContactSelection: { result, extraAccountId in
+                    LegacyRouteBridge.contactSelectionParameters(from: result, extraAccountId: extraAccountId) { params in
+                        Router.shared.use(ContactSelectedUsersRouter, parameters: params, closure: nil)
                     }
+                },
+                openTeamConversation: legacyOpenTeamChat,
+                appendRoute: { destination in
+                    if routePath.last != destination { routePath.append(destination) }
+                },
+                openChatRoute: { NEChatUIKitSwiftUIClient.shared.router.enqueue($0) },
+                closeAIRobot: {
+                    if routePath.last == .aiRobotList { routePath.removeLast() }
                 }
-            )
-        case .contactAIUserList:
-            AIUserListView(viewModel: AIUserListViewModel(), token: contactToken)
-        case let .contactUserInfo(accountId, isRobot):
-            ContactUserInfoView(
-                viewModel: ContactUserInfoViewModel(
-                    accountId: accountId,
-                    isCurrentUser: accountId == IMKitClient.instance.account(),
-                    isRobot: isRobot
-                ),
-                token: contactToken
-            )
-        case .aiRobotList:
-            AIRobotEntryView(token: chatToken) { route in
-                NEChatUIKitSwiftUIClient.shared.router.enqueue(route)
+            ),
+            browser: { url, title in
+                AnyView(DemoWebPageView(title: title, url: url).demoHidesTabBar())
             }
-        case .mineProfile:
-            MineView()
-                .environmentObject(environment)
-        case let .teamJoin(teamId):
-            TeamJoinView(
-                teamId: teamId,
-                style: teamStyle,
-                token: teamToken,
-                onOpenTeamChat: legacyOpenTeamChat
-            )
-        case let .teamDetail(teamId):
-            TeamDetailView(
-                teamId: teamId,
-                style: teamStyle,
-                token: teamToken,
-                onOpenTeamChat: legacyOpenTeamChat
-            )
-        case let .teamSetting(teamId):
-            TeamSettingView(
-                teamId: teamId,
-                style: teamStyle,
-                token: teamToken,
-                config: NETeamSwiftUIConfigCenter.shared.current()
-            )
-        case let .teamMemberSelect(teamId):
-            TeamMemberSelectView(
-                teamId: teamId,
-                style: teamStyle,
-                token: teamToken,
-                config: NETeamSwiftUIConfigCenter.shared.current()
-            )
-        }
+        )
+        .make(route)
     }
 
     private func appendPendingRouteIfNeeded() {
@@ -626,35 +540,5 @@ struct LegacyRouteHostView<Content: View>: View {
         if routePath.last == .forwardSelection {
             routePath.removeLast()
         }
-    }
-
-    private var currentConversationMode: ConversationMode {
-        IMKitClient.instance.isV2CloudConversationEnabled ? .cloud : .local
-    }
-
-    private var currentContactConfig: ContactSwiftUIConfig {
-        var config = ContactSwiftUIConfigCenter.shared.config
-        config.styleMode = environment.themeMode == .fun ? .fun : .normal
-        return config
-    }
-
-    private var chatToken: ChatThemeToken {
-        environment.themeMode == .fun ? .fun : .normal
-    }
-
-    private var contactToken: ContactThemeToken {
-        environment.themeMode == .fun ? .fun : .normal
-    }
-
-    private var conversationToken: ConversationThemeToken {
-        environment.themeMode == .fun ? .fun : .normal
-    }
-
-    private var teamStyle: NETeamSwiftUIStyleMode {
-        environment.themeMode == .fun ? .fun : .normal
-    }
-
-    private var teamToken: NETeamThemeToken {
-        teamStyle == .fun ? FunTeamThemeToken.default : NormalTeamThemeToken.default
     }
 }

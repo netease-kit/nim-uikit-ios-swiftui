@@ -5,8 +5,6 @@
 import Foundation
 
 public enum NEConversationUIKitSwiftUIConstants {
-  public static let telemetryComponentName = "ConversationUIKitSwiftUI"
-  public static let telemetryLanguage = "swiftui"
   public static let atMessageChangeNotification = Notification.Name("at_message_change_noti")
   public static let clearAtMessageRoute = "ClearAtMessageRemind"
 }

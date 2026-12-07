@@ -5,7 +5,7 @@
 import Foundation
 import SwiftUI
 import NEChatKit
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import NIMSDK
 
 public struct CollectionMessagesView: View {
@@ -81,7 +81,7 @@ public struct CollectionMessagesView: View {
                 selectContent(row)
               },
               onMore: {
-                pendingOperationRow = row
+                presentOperationMenu(for: row)
               },
               onOpenURL: { url, displayText in
                 onOpenURL(url, displayText, .textPreview, row)
@@ -89,6 +89,10 @@ public struct CollectionMessagesView: View {
             )
             .padding(.horizontal, cardHorizontalInset)
             .padding(.bottom, 12)
+            // 与图片搜索一致：长按收藏条目也走同一套动作菜单。
+            .onLongPressGesture {
+              presentOperationMenu(for: row)
+            }
             .onAppear {
               viewModel.loadMoreIfNeeded(currentRow: row)
             }
@@ -143,13 +147,16 @@ public struct CollectionMessagesView: View {
         pendingDeleteCollectionId = nil
       }
     )
-    .neCommonConfirmationDialog(
-      operationDialogState,
-      onAction: handleOperationDialogAction,
-      onDismiss: {
-        pendingOperationRow = nil
+    .overlay {
+      if let dialog = operationDialogState {
+        ChatActionSheetView(
+          actions: dialog.actions,
+          token: token,
+          onSelect: handleOperationDialogAction,
+          onCancel: { pendingOperationRow = nil }
+        )
       }
-    )
+    }
     .environment(\.neChatChildRouteBackAction, nil)
   }
 
@@ -267,9 +274,24 @@ public struct CollectionMessagesView: View {
   }
 
   private var operationDialogState: NECommonDialogState? {
-    guard let row = pendingOperationRow else {
-      return nil
+    pendingOperationRow.flatMap(operationDialog(for:))
+  }
+
+  /// 普通皮肤直接用系统 UIAlertController，Fun 皮肤用列内底部面板。
+  private func presentOperationMenu(for row: CollectionMessageRowState) {
+    guard let dialog = operationDialog(for: row) else { return }
+    if token.styleMode == .normal {
+      ChatSystemActionSheet.present(
+        actions: dialog.actions,
+        onSelect: { action in handleOperationDialogAction(action, for: row) },
+        onCancel: {}
+      )
+    } else {
+      pendingOperationRow = row
     }
+  }
+
+  private func operationDialog(for row: CollectionMessageRowState) -> NECommonDialogState? {
     var actions = [
       NECommonDialogAction(
         id: "delete",
@@ -313,6 +335,11 @@ public struct CollectionMessagesView: View {
       return
     }
     pendingOperationRow = nil
+    handleOperationDialogAction(action, for: row)
+  }
+
+  private func handleOperationDialogAction(_ action: NECommonDialogAction,
+                                           for row: CollectionMessageRowState) {
     switch action.id {
     case "delete":
       pendingDeleteCollectionId = row.id
@@ -851,7 +878,7 @@ private struct CollectionMessageContentView: View {
         if let downloadProgress {
           MessageDownloadProgressView(progress: downloadProgress, token: token)
         } else {
-          Image("video_play", bundle: NECommonUIKitSwiftUIBundle.bundle)
+          Image("video_play", bundle: NEBaseUIKitSwiftUIBundle.bundle)
             .renderingMode(.original)
             .resizable()
             .scaledToFit()
@@ -914,7 +941,7 @@ private struct CollectionMessageContentView: View {
 
   private func mediaPlaceholder(label: String) -> some View {
     Image(NEChatCommonPresentation.mediaPlaceholderImageName(token: token),
-          bundle: NECommonUIKitSwiftUIBundle.bundle)
+          bundle: NEBaseUIKitSwiftUIBundle.bundle)
       .renderingMode(.original)
       .resizable()
       .scaledToFit()

@@ -45,12 +45,12 @@ public final class ContactTeamListViewModel: ObservableObject {
         self.rows = (teams ?? [])
           .sorted { $0.createTime > $1.createTime }
           .map { team in
-            let teamId = team.teamId ?? ""
+            let teamId = team.teamId
             return ContactEntryState(
               id: "team.\(teamId)",
               kind: .team,
               accountId: teamId,
-              title: team.name ?? teamId,
+              title: team.name,
               subtitle: nil,
               avatarURL: team.avatar,
               avatarName: team.name,

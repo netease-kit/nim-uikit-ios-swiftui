@@ -2,7 +2,7 @@
 // Use of this source code is governed by a MIT license that can be
 // found in the LICENSE file.
 
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import NEChatKit
 import SwiftUI
 
@@ -54,6 +54,12 @@ public struct ContactRowView: View {
 
       if entry.unreadCount > 0 {
         ContactUnreadBadge(count: entry.unreadCount, token: token)
+      }
+
+      // 与 Swift UIKit 的 ContactOthers 行一致：跳转型入口（验证消息/黑名单/
+      // 我的群聊/机器人等）右侧有箭头，好友行没有。
+      if entry.showsDisclosure {
+        NECommonChevronView(isEnabled: !entry.isDisabled)
       }
     }
     .frame(height: entry.kind == .friend ? token.rowHeight : token.headerRowHeight)

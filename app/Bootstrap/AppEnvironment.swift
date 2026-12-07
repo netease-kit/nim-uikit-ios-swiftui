@@ -5,7 +5,7 @@
 import SwiftUI
 import NEChatKit
 import Combine
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 
 /// Global application environment, managing login state, theme mode, and current account.
 @MainActor
@@ -42,17 +42,11 @@ final class AppEnvironment: ObservableObject {
     /// App-level system settings prompt for denied iOS permissions.
     @Published var settingsPrompt: AppSettingsPrompt?
 
-    private var didSetup = false
-
     // MARK: - Initial setup
 
     func setup() {
-        guard !didSetup else {
-            return
-        }
-        didSetup = true
-
         themeMode = ThemeMode(rawValue: UserDefaults.standard.string(forKey: AppConstants.UserDefaultsKey.themeMode) ?? "") ?? .normal
+        AppBootstrap.syncSwiftUIModuleTheme(themeMode)
 
         AppBootstrap.onLoginSuccess = { [weak self] in
             Task { @MainActor in

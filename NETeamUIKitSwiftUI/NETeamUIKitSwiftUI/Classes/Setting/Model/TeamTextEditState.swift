@@ -49,6 +49,9 @@ public struct TeamTextEditState: Equatable {
     guard canEdit, !isSaving else {
       return false
     }
+    guard field == .introduce || text.rangeOfCharacter(from: .newlines) == nil else {
+      return false
+    }
     switch field {
     case .name:
       return !text.isEmpty

@@ -2,9 +2,10 @@
 // Use of this source code is governed by a MIT license that can be
 // found in the LICENSE file.
 
+import Combine
 import NEChatKit
 import NEChatUIKitSwiftUI
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import NEContactUIKitSwiftUI
 import NEConversationUIKitSwiftUI
 import NETeamUIKitSwiftUI
@@ -12,21 +13,51 @@ import SwiftUI
 
 struct ConversationActionRouteHostView<Content: View>: View {
     @EnvironmentObject var environment: AppEnvironment
+    @Environment(\.neAdaptivePageSourceActions) private var sourceActions
+    @Environment(\.neAdaptiveNavigationContext) private var navigationContext
+    @Environment(\.neChatOwnedPresentationActions) private var ownedActions
     @StateObject private var teamClient = NETeamUIKitSwiftUIClient.shared
-    @State private var route: ConversationActionRoute?
-    @State private var toast: ConversationActionToast?
+    @StateObject private var actionSink = ConversationActionPresentationSink()
+    @State private var pendingScanRoute: NEChatSwiftUIRoute?
     @State private var isCreatingTeam = false
     @State private var pendingCreatedTeamChat: ChatSessionContext?
     private let content: Content
+    private let ownedAction: ConversationAction?
+    @State private var sourceHostID = UUID()
+    @State private var lifecycleID = UUID()
+
+    private var route: ConversationActionRoute? {
+        get { ownedAction.flatMap(ConversationActionRoute.init(action:)) ?? actionSink.route }
+        nonmutating set { actionSink.route = newValue }
+    }
+
+    private var toast: ConversationActionToast? {
+        get { actionSink.toast }
+        nonmutating set { actionSink.toast = newValue }
+    }
 
     init(@ViewBuilder content: () -> Content) {
         self.content = content()
+        ownedAction = nil
+    }
+
+    init(ownedAction: ConversationAction) where Content == EmptyView {
+        content = EmptyView()
+        self.ownedAction = ownedAction
     }
 
     var body: some View {
+        Group {
+          if ownedAction != nil {
+            destination
+              .neAdaptivePageLifecycle(onAppear: sourceAppeared, onDisappear: sourceDisappeared)
+              .neAdaptivePageLifecycleScope(.init(occurrenceID: lifecycleID,
+                isPresented: navigationContext?.isPresented ?? true))
+          } else {
         content
             .navigationDestination(isPresented: routeIsPresentedBinding) {
                 destination
+                    .neAdaptivePageLifecycleScope(nil)
             }
             .onAppear {
                 installConversationActionHandler()
@@ -35,6 +66,11 @@ struct ConversationActionRouteHostView<Content: View>: View {
             .onChange(of: teamClient.route?.id) { _ in
                 handleTeamRoute(teamClient.route)
             }
+            .onChange(of: route?.id) { _ in
+                flushPendingScanRouteIfNeeded()
+            }
+          }
+        }
             .neCommonTransientOverlay(toast, placement: .top, topPadding: 52, onDismiss: { value in
                 if toast?.id == value.id {
                     toast = nil
@@ -49,12 +85,22 @@ struct ConversationActionRouteHostView<Content: View>: View {
             }
     }
 
+    private func sourceAppeared() {
+        guard ownedAction == .createDiscussion || ownedAction == .createSeniorTeam else { return }
+        sourceHostID = UUID()
+        sourceActions?.appear(sourceHostID)
+    }
+
+    private func sourceDisappeared() { sourceActions?.hide(sourceHostID) }
+
     @ViewBuilder
     private var destination: some View {
         if let route {
             switch route {
             case .scanQR:
-                ConversationQRScannerView(token: conversationToken)
+                ConversationQRScannerView(token: conversationToken) { nextRoute in
+                    handoffScanRoute(nextRoute)
+                }
             case .addFriend:
                 ContactFindFriendView(token: contactToken)
                     .demoHidesTabBar()
@@ -79,7 +125,7 @@ struct ConversationActionRouteHostView<Content: View>: View {
                     dismissOnComplete: false,
                     onComplete: createDiscussion
                 )
-                .onDisappear(perform: openPendingCreatedTeamChatIfNeeded)
+                .onDisappear { if ownedAction == nil { openPendingCreatedTeamChatIfNeeded() } }
                 .demoHidesTabBar()
             case .createAdvancedTeam:
                 ContactSelectionView(
@@ -95,7 +141,7 @@ struct ConversationActionRouteHostView<Content: View>: View {
                     dismissOnComplete: false,
                     onComplete: createAdvancedTeam
                 )
-                .onDisappear(perform: openPendingCreatedTeamChatIfNeeded)
+                .onDisappear { if ownedAction == nil { openPendingCreatedTeamChatIfNeeded() } }
                 .demoHidesTabBar()
             case let .team(route):
                 teamDestination(route)
@@ -172,6 +218,31 @@ struct ConversationActionRouteHostView<Content: View>: View {
         )
     }
 
+    private func handoffScanRoute(_ nextRoute: NEChatSwiftUIRoute) {
+        pendingScanRoute = nextRoute
+        route = nil
+        NETeamUIKitSwiftUIClient.shared.dismissRoute()
+
+        // The route binding changes before NavigationStack removes its
+        // destination. The onChange hook below flushes after that state
+        // transition, and this delayed fallback covers iOS versions that do
+        // not emit an observable route change for a boolean destination.
+        flushPendingScanRouteIfNeeded()
+    }
+
+    private func flushPendingScanRouteIfNeeded() {
+        guard route == nil, pendingScanRoute != nil else {
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+            guard self.route == nil, let pendingScanRoute = self.pendingScanRoute else {
+                return
+            }
+            self.pendingScanRoute = nil
+            NEChatUIKitSwiftUIClient.shared.router.enqueue(pendingScanRoute)
+        }
+    }
+
     private var contactToken: ContactThemeToken {
         environment.themeMode == .fun ? .fun : .normal
     }
@@ -190,16 +261,7 @@ struct ConversationActionRouteHostView<Content: View>: View {
 
     private func installConversationActionHandler() {
         var config = ConversationSwiftUIConfigCenter.shared.current()
-        config.actionHandler = { action in
-            Task { @MainActor in
-                open(action)
-            }
-        }
-        config.qrScanHandler = {
-            Task { @MainActor in
-                route = .scanQR
-            }
-        }
+        actionSink.bindHandlers(to: &config)
         NEConversationUIKitSwiftUIClient.shared.updateConfig(config)
     }
 
@@ -214,24 +276,6 @@ struct ConversationActionRouteHostView<Content: View>: View {
         teamClient.onOpenTeamChat?(conversationId)
     }
 
-    private func open(_ action: ConversationAction) {
-        switch action {
-        case .addFriend:
-            route = .addFriend
-        case .joinTeam:
-            route = .joinTeam
-        case .createDiscussion:
-            route = .createDiscussion
-        case .createSeniorTeam:
-            route = .createAdvancedTeam
-        case .scanQR:
-            route = .scanQR
-        @unknown default:
-            toast = ConversationActionToast(
-                message: NEConversationUIKitSwiftUIBundle.localized("scan_qr_no_result", value: "No valid content recognized")
-            )
-        }
-    }
 
     private func createDiscussion(_ result: ContactSelectionResult) {
         guard !isCreatingTeam else {
@@ -248,6 +292,12 @@ struct ConversationActionRouteHostView<Content: View>: View {
             toast = ConversationActionToast(message: DemoNetworkPresentation.networkMessage())
             return
         }
+
+        let source: NEAdaptivePresentationSource?
+        if ownedAction != nil {
+            guard let captured = sourceActions?.capture(sourceHostID) else { return }
+            source = captured
+        } else { source = nil }
 
         isCreatingTeam = true
         let fallbackName = NEConversationUIKitSwiftUIBundle.localized("discussion_group", value: "Temperature Group")
@@ -266,7 +316,9 @@ struct ConversationActionRouteHostView<Content: View>: View {
 
             TeamRepo.shared.createTeam(params, members: accountIds, postscript: nil) { createResult, error in
                 Task { @MainActor in
+                    defer { source?.finish() }
                     isCreatingTeam = false
+                    guard source?.isCurrent() ?? true else { return }
                     if let error {
                         toast = ConversationActionToast(message: DemoNetworkPresentation.message(for: error))
                         return
@@ -277,14 +329,19 @@ struct ConversationActionRouteHostView<Content: View>: View {
                         toast = ConversationActionToast(message: NEConversationUIKitSwiftUIBundle.localized("scan_qr_no_result", value: "No valid content recognized"))
                         return
                     }
-                    pendingCreatedTeamChat = ChatSessionContext(
+                    let context = ChatSessionContext(
                         kind: .team,
                         conversationId: conversationId,
                         title: name,
                         sessionId: teamId,
                         sessionName: name
                     )
-                    route = nil
+                    if let source {
+                        _ = ownedActions?.open(source, .teamChat(context))
+                    } else {
+                        pendingCreatedTeamChat = context
+                        route = nil
+                    }
                 }
             }
         }
@@ -306,6 +363,12 @@ struct ConversationActionRouteHostView<Content: View>: View {
             return
         }
 
+        let source: NEAdaptivePresentationSource?
+        if ownedAction != nil {
+            guard let captured = sourceActions?.capture(sourceHostID) else { return }
+            source = captured
+        } else { source = nil }
+
         isCreatingTeam = true
         let fallbackName = NETeamUIKitSwiftUIBundle.localized("senior_team", value: "Group")
         resolveUIKitTeamName(selectedNames: result.names, fallback: fallbackName) { name in
@@ -318,7 +381,9 @@ struct ConversationActionRouteHostView<Content: View>: View {
 
             TeamRepo.shared.createSwiftUIAdvancedTeam(request: request) { createResult, error in
                 Task { @MainActor in
+                    defer { source?.finish() }
                     isCreatingTeam = false
+                    guard source?.isCurrent() ?? true else { return }
                     if let error {
                         toast = ConversationActionToast(message: DemoNetworkPresentation.message(for: error))
                         return
@@ -327,14 +392,19 @@ struct ConversationActionRouteHostView<Content: View>: View {
                         toast = ConversationActionToast(message: NEConversationUIKitSwiftUIBundle.localized("scan_qr_no_result", value: "No valid content recognized"))
                         return
                     }
-                    pendingCreatedTeamChat = ChatSessionContext(
+                    let context = ChatSessionContext(
                         kind: .team,
                         conversationId: createResult.conversationId,
                         title: createResult.name,
                         sessionId: createResult.teamId,
                         sessionName: createResult.name
                     )
-                    route = nil
+                    if let source {
+                        _ = ownedActions?.open(source, .teamChat(context))
+                    } else {
+                        pendingCreatedTeamChat = context
+                        route = nil
+                    }
                 }
             }
         }
@@ -380,13 +450,56 @@ struct ConversationActionRouteHostView<Content: View>: View {
     }
 }
 
-private enum ConversationActionRoute: Identifiable {
+/// Presentation values only. Global configuration callbacks must not retain
+/// the host View, its Content, Binding locations or business view models.
+@MainActor
+final class ConversationActionPresentationSink: ObservableObject {
+    @Published var route: ConversationActionRoute?
+    @Published var toast: ConversationActionToast?
+
+    func bindHandlers(to config: inout ConversationSwiftUIConfig) {
+        config.actionHandler = { [weak self] action in
+            Task { @MainActor [weak self] in
+                self?.applyAction(action)
+            }
+        }
+        config.qrScanHandler = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.route = .scanQR
+            }
+        }
+    }
+
+    func applyAction(_ action: ConversationAction) {
+        if let next = ConversationActionRoute(action: action) {
+            route = next
+        } else {
+            toast = ConversationActionToast(
+                message: NEConversationUIKitSwiftUIBundle.localized("scan_qr_no_result", value: "No valid content recognized")
+            )
+        }
+    }
+
+}
+
+enum ConversationActionRoute: Identifiable {
     case scanQR
     case addFriend
     case joinTeam
     case createDiscussion
     case createAdvancedTeam
     case team(NETeamSwiftUIRoute)
+
+    init?(action: ConversationAction) {
+        switch action {
+        case .addFriend: self = .addFriend
+        case .joinTeam: self = .joinTeam
+        case .createDiscussion: self = .createDiscussion
+        case .createSeniorTeam: self = .createAdvancedTeam
+        case .scanQR: self = .scanQR
+        @unknown default: return nil
+        }
+    }
 
     var id: String {
         switch self {
@@ -406,7 +519,7 @@ private enum ConversationActionRoute: Identifiable {
     }
 }
 
-private struct ConversationActionToast: Identifiable, Equatable {
+struct ConversationActionToast: Identifiable, Equatable {
     var id = UUID().uuidString
     var message: String
 }

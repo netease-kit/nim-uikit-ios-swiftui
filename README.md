@@ -11,11 +11,12 @@ IM UIKit SwiftUI 适合使用 SwiftUI 框架开发 iOS 应用的团队，最低�
 ## 组件架构
 
 ```
-NECommonUIKitSwiftUI   ──→  基础层（无内部依赖）
-NEChatUIKitSwiftUI     ──→  NEChatKit + NECommonUIKitSwiftUI + lottie-ios
-NETeamUIKitSwiftUI     ──→  NEChatKit + NECommonUIKitSwiftUI
-NEConversationUIKitSwiftUI ──→ NEChatKit + NEChatUIKitSwiftUI + NECommonUIKitSwiftUI
-NEContactUIKitSwiftUI  ──→  NEChatKit + NEChatUIKitSwiftUI + NETeamUIKitSwiftUI + NECommonUIKitSwiftUI
+NEBaseUIKitSwiftUI   ──→  基础层（无内部依赖）
+NEAdaptiveUIKitSwiftUI ──→  NEBaseUIKitSwiftUI（折叠屏外壳/共享 detail/rail）
+NEChatUIKitSwiftUI     ──→  NEChatKit + NEBaseUIKitSwiftUI + lottie-ios
+NETeamUIKitSwiftUI     ──→  NEChatKit + NEBaseUIKitSwiftUI
+NEConversationUIKitSwiftUI ──→ NEChatKit + NEChatUIKitSwiftUI + NEBaseUIKitSwiftUI
+NEContactUIKitSwiftUI  ──→  NEChatKit + NEChatUIKitSwiftUI + NETeamUIKitSwiftUI + NEBaseUIKitSwiftUI
 NEAISearchKitSwiftUI   ──→  NEChatKit
 ```
 
@@ -39,13 +40,40 @@ pod install
 open app.xcworkspace
 ```
 
+> 开源客户如果本机没有配置 GitHub SSH key，请使用 HTTPS 地址克隆：
+>
+> ```bash
+> git clone https://github.com/netease-kit/nim-uikit-ios-swiftui.git
+> ```
+
 ### 使用组件
 
 在 Podfile 中添加：
 
 ```ruby
-pod 'NEChatUIKitSwiftUI', '10.9.30-beta'
-pod 'NEConversationUIKitSwiftUI', '10.9.30-beta'
+source 'https://github.com/CocoaPods/Specs.git'
+source 'https://github.com/netease-im/Specs.git'
+
+pod 'NEChatKit', '10.9.78'
+
+pod 'NEBaseUIKitSwiftUI', '10.9.30-beta2'
+pod 'NEChatUIKitSwiftUI', '10.9.30-beta2'
+pod 'NEConversationUIKitSwiftUI', '10.9.30-beta2'
+pod 'NEContactUIKitSwiftUI', '10.9.30-beta2'
+pod 'NETeamUIKitSwiftUI', '10.9.30-beta2'
+
+# 折叠屏可选
+pod 'NEAdaptiveUIKitSwiftUI', '10.9.30-beta2'
+
+# AI 划词搜索可选
+pod 'NEAISearchKitSwiftUI', '10.9.30-beta2'
+```
+
+如果提示找不到 `10.9.30-beta2`，先执行：
+
+```bash
+pod repo update netease-im
+pod install
 ```
 
 ### 查看源码

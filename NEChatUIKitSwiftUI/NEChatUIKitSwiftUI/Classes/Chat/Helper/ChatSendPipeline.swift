@@ -15,6 +15,10 @@ public struct ChatSendTextRequest: Equatable {
   public var replyToMessageServerId: String?
   public var mentionedAccountIds: Set<String>
   public var mentions: [ChatMentionState]
+  /// Explicit SDK target for callers that already have the message. No UI ID is
+  /// ever used as an SDK lookup key. Existing callers leave this nil.
+  public var replyTarget: V2NIMMessage? = nil
+  var replyPresentationIdentity: String? = nil
 
   public init(conversationId: String,
               context: ChatSessionContext? = nil,
@@ -32,6 +36,19 @@ public struct ChatSendTextRequest: Equatable {
     self.replyToMessageServerId = replyToMessageServerId
     self.mentionedAccountIds = mentionedAccountIds
     self.mentions = mentions
+  }
+
+  public static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.conversationId == rhs.conversationId && lhs.context == rhs.context &&
+      lhs.text == rhs.text && lhs.richTextTitle == rhs.richTextTitle &&
+      lhs.replyToMessageId == rhs.replyToMessageId && lhs.replyToMessageServerId == rhs.replyToMessageServerId &&
+      lhs.mentionedAccountIds == rhs.mentionedAccountIds && lhs.mentions == rhs.mentions &&
+      lhs.replyPresentationIdentity == rhs.replyPresentationIdentity &&
+      lhs.replyEqualityKey == rhs.replyEqualityKey
+  }
+
+  private var replyEqualityKey: ChatReplyTargetEqualityKey? {
+    replyTarget.map { ChatReplyTargetEqualityKey(message: $0, presentationIdentity: replyPresentationIdentity) }
   }
 }
 
@@ -183,7 +200,10 @@ public final class NEChatKitSendPipeline: ChatTextSending, ChatPreparedTextSendi
       completion(.success(ChatSendResultState(row: row, result: result)))
     }
 
-    if let replyToMessageId = request.replyToMessageId, !replyToMessageId.isEmpty {
+    if let replyTarget = request.replyTarget {
+      sendReplyMessage(message, replyMessage: replyTarget, request: request,
+                       aiUserAccountId: aiUserAccountId, sendCompletion: sendCompletion)
+    } else if let replyToMessageId = request.replyToMessageId, !replyToMessageId.isEmpty {
       chatRepo.getMessageListByIds([replyToMessageId]) { [chatRepo] messages, error in
         if let error {
           NEChatSwiftUILogger.log("sendPipeline resolveReply error=\(error) replyToMessageId=\(replyToMessageId)")
@@ -209,7 +229,7 @@ public final class NEChatKitSendPipeline: ChatTextSending, ChatPreparedTextSendi
           conversationId: request.conversationId,
           conversationType: V2NIMConversationIdUtil.conversationType(request.conversationId)
         )
-        chatRepo.findReplyMessage(reference: reference) { [chatRepo] fallbackMessage, fallbackError in
+        chatRepo.findReplyMessage(reference: reference) { fallbackMessage, fallbackError in
           if let fallbackError {
             NEChatSwiftUILogger.log("sendPipeline findReplyMessage error=\(fallbackError) replyToMessageId=\(replyToMessageId)")
             completion(.failure(fallbackError))
@@ -313,10 +333,12 @@ public final class NEChatKitSendPipeline: ChatTextSending, ChatPreparedTextSendi
     )
 
     if let context = request.context, context.usesTopicHistory {
-      var topicParams = V2NIMSendTopicMessageParams()
+      let topicParams = V2NIMSendTopicMessageParams()
       topicParams.sendMessageParams = params
       if context.topic == nil {
-        topicParams.createTopicParams = V2NIMCreateTopicParams()
+        let createParams = V2NIMCreateTopicParams()
+        createParams.topicName = Self.defaultTopicName(for: message)
+        topicParams.createTopicParams = createParams
       }
       topicRepo.sendTopicMessage(
         message: message,
@@ -401,7 +423,9 @@ public final class NEChatKitSendPipeline: ChatTextSending, ChatPreparedTextSendi
       let topicParams = V2NIMSendTopicMessageParams()
       topicParams.sendMessageParams = params
       if context.topic == nil {
-        topicParams.createTopicParams = V2NIMCreateTopicParams()
+        let createParams = V2NIMCreateTopicParams()
+        createParams.topicName = Self.defaultTopicName(for: message)
+        topicParams.createTopicParams = createParams
       }
       topicRepo.sendTopicMessage(
         message: message,
@@ -422,6 +446,23 @@ public final class NEChatKitSendPipeline: ChatTextSending, ChatPreparedTextSendi
       code: code,
       userInfo: [NSLocalizedDescriptionKey: message]
     )
+  }
+
+  private static func defaultTopicName(for message: V2NIMMessage) -> String {
+    let text = message.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    if message.messageType == .MESSAGE_TYPE_TEXT, !text.isEmpty {
+      return String(text.prefix(20))
+    }
+
+    let summary = TopicRepo.shared.swiftUIBotSubSessionSummaryText(
+      for: message,
+      localizer: { key, value in NEChatUIKitSwiftUIBundle.localized(key, value: value) },
+      maxLength: 20
+    )
+    if !summary.isEmpty {
+      return summary
+    }
+    return NEChatUIKitSwiftUIBundle.localized("search_message", value: "Message")
   }
 
   private static func shouldTreatNilZeroProgressAsInterception(_ message: V2NIMMessage) -> Bool {

@@ -8,14 +8,13 @@ import SwiftUI
 
 enum NEAISearchSwiftUIConstants {
   static let moduleName = "NEAISearchKitSwiftUI"
-  static let telemetryComponentName = "AISearchKitSwiftUI"
-  static let telemetryLanguage = "swiftui"
   static let pluginVersion = "1.0.0"
   static let operationIconName = "op_ai_word"
   static let expandIconName = "ai_expand"
   static let aiModelTemperature: CGFloat = 0.8
   static let defaultPanelHeight: CGFloat = 406
   static let expandedPanelHeight: CGFloat = 700
+  static let columnDimOpacity = 0.4
   static let darkTextColor = Color(hex: 0x333333)
   static let titleTextColor = Color(hex: 0x333333)
   static let placeholderTextColor = Color(hex: 0xAAAAAA)

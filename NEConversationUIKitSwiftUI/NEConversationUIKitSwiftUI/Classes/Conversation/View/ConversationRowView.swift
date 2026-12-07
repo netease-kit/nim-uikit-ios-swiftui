@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 import NEChatUIKitSwiftUI
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import SwiftUI
 
 struct ConversationRowView: View {
@@ -16,11 +16,23 @@ struct ConversationRowView: View {
 
       VStack(alignment: .leading, spacing: token.styleMode == .fun ? 8 : 6) {
         HStack(spacing: 8) {
-          Text(row.title)
-            .font(.system(size: token.titleFontSize))
-            .foregroundColor(token.primaryTextColor)
-            .lineLimit(1)
-            .truncationMode(.tail)
+          HStack(spacing: 2) {
+            Text(row.title)
+              .font(.system(size: token.titleFontSize))
+              .foregroundColor(token.primaryTextColor)
+              .lineLimit(1)
+              .truncationMode(.tail)
+
+            if row.isRobot {
+              Image("robot_icon", bundle: NEConversationUIKitSwiftUIBundle.bundle)
+                .renderingMode(.original)
+                .resizable()
+                .scaledToFit()
+                .frame(width: 22, height: 18)
+                .fixedSize()
+                .accessibilityLabel("AI")
+            }
+          }
 
           Spacer(minLength: 8)
 
@@ -77,7 +89,7 @@ struct ConversationRowView: View {
         )
         .neCommonTheme(NEConversationCommonPresentation.commonTheme(for: token))
 
-        if let online = row.isOnline {
+        if !row.isRobot, let online = row.isOnline {
           Circle()
             .fill(online ? token.onlineColor : token.offlineColor)
             .frame(width: token.onlineIndicatorSize, height: token.onlineIndicatorSize)
@@ -85,7 +97,7 @@ struct ConversationRowView: View {
         }
       }
 
-      if let unreadText = row.unreadText {
+      if !row.isMuted, let unreadText = row.unreadText {
         Text(unreadText)
           .font(.system(size: 11, weight: .medium))
           .foregroundColor(token.unreadTextColor)
@@ -95,6 +107,14 @@ struct ConversationRowView: View {
           .frame(minWidth: token.unreadMinHeight, minHeight: token.unreadMinHeight)
           .background(token.unreadBackgroundColor, in: Capsule())
           .offset(x: 8, y: -8)
+      }
+
+      if row.isMuted && row.unreadCount > 0 {
+        Circle()
+          .fill(token.unreadBackgroundColor)
+          .frame(width: 8, height: 8)
+          .offset(x: -1, y: 1)
+          .accessibilityIdentifier("id.mutedUnreadDot")
       }
     }
     .frame(width: token.avatarSize, height: token.avatarSize)

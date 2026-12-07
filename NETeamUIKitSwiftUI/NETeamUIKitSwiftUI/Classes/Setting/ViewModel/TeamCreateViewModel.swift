@@ -5,7 +5,7 @@
 import Combine
 import Foundation
 import NEChatKit
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 
 @MainActor
 public final class TeamCreateViewModel: ObservableObject {

@@ -21,6 +21,29 @@ public struct ChatOperationResult {
 }
 
 public protocol ChatMessageOperationPerforming {
+  // Exact-object entry points are separate requirements so existential dispatch
+  // reaches production implementations without changing legacy defaults.
+  func deleteMessage(exactMessage: V2NIMMessage,
+                     completion: @escaping (Result<ChatOperationResult, Error>) -> Void)
+  func revokeMessage(exactMessage: V2NIMMessage,
+                     completion: @escaping (Result<ChatOperationResult, Error>) -> Void)
+  func pinMessage(exactMessage: V2NIMMessage, isPinned: Bool,
+                  completion: @escaping (Result<ChatOperationResult, Error>) -> Void)
+  func topMessage(exactMessage: V2NIMMessage, context: ChatSessionContext,
+                  completion: @escaping (Result<ChatOperationResult, Error>) -> Void)
+  func untopMessage(exactMessage: V2NIMMessage, context: ChatSessionContext,
+                    completion: @escaping (Result<ChatOperationResult, Error>) -> Void)
+  func unpinMessage(exactMessage: V2NIMMessage,
+                    completion: @escaping (Result<ChatOperationResult, Error>) -> Void)
+  func collectMessage(exactMessage: V2NIMMessage, conversationName: String,
+                      displayRow: MessageRowState?,
+                      completion: @escaping (Result<ChatOperationResult, Error>) -> Void)
+  func voiceToText(exactMessage: V2NIMMessage,
+                   completion: @escaping (Result<String, Error>) -> Void)
+  func forwardMessages(exactMessages: [V2NIMMessage], targets: [ChatForwardTargetState],
+                       comment: String?, merged: Bool, sourceConversationId: String,
+                       sourceConversationName: String?, depth: Int,
+                       completion: @escaping (Result<ChatOperationResult, Error>) -> Void)
   func deleteMessage(id: String,
                      completion: @escaping (Result<ChatOperationResult, Error>) -> Void)
   func revokeMessage(id: String,
@@ -75,6 +98,80 @@ public protocol ChatMessageOperationPerforming {
 }
 
 public extension ChatMessageOperationPerforming {
+  func deleteMessage(exactMessage: V2NIMMessage,
+                     completion: @escaping (Result<ChatOperationResult, Error>) -> Void) {
+    bridgeExactMessage(exactMessage, completion: completion) { deleteMessage(id: $0, completion: completion) }
+  }
+
+  func revokeMessage(exactMessage: V2NIMMessage,
+                     completion: @escaping (Result<ChatOperationResult, Error>) -> Void) {
+    bridgeExactMessage(exactMessage, completion: completion) { revokeMessage(id: $0, completion: completion) }
+  }
+
+  func pinMessage(exactMessage: V2NIMMessage, isPinned: Bool,
+                  completion: @escaping (Result<ChatOperationResult, Error>) -> Void) {
+    bridgeExactMessage(exactMessage, completion: completion) { pinMessage(id: $0, isPinned: isPinned, completion: completion) }
+  }
+
+  func topMessage(exactMessage: V2NIMMessage, context: ChatSessionContext,
+                  completion: @escaping (Result<ChatOperationResult, Error>) -> Void) {
+    bridgeExactMessage(exactMessage, completion: completion) { topMessage(id: $0, context: context, completion: completion) }
+  }
+
+  func untopMessage(exactMessage: V2NIMMessage, context: ChatSessionContext,
+                    completion: @escaping (Result<ChatOperationResult, Error>) -> Void) {
+    bridgeExactMessage(exactMessage, completion: completion) { untopMessage(id: $0, context: context, completion: completion) }
+  }
+
+  func unpinMessage(exactMessage: V2NIMMessage,
+                    completion: @escaping (Result<ChatOperationResult, Error>) -> Void) {
+    bridgeExactMessage(exactMessage, completion: completion) { unpinMessage(id: $0, completion: completion) }
+  }
+
+  func collectMessage(exactMessage: V2NIMMessage, conversationName: String,
+                      displayRow: MessageRowState?,
+                      completion: @escaping (Result<ChatOperationResult, Error>) -> Void) {
+    bridgeExactMessage(exactMessage, completion: completion) {
+      collectMessage(id: $0, conversationName: conversationName, displayRow: displayRow, completion: completion)
+    }
+  }
+
+  func voiceToText(exactMessage: V2NIMMessage,
+                   completion: @escaping (Result<String, Error>) -> Void) {
+    bridgeExactMessage(exactMessage, completion: completion) { voiceToText(id: $0, completion: completion) }
+  }
+
+  func forwardMessages(exactMessages: [V2NIMMessage], targets: [ChatForwardTargetState],
+                       comment: String?, merged: Bool, sourceConversationId: String,
+                       sourceConversationName: String?, depth: Int,
+                       completion: @escaping (Result<ChatOperationResult, Error>) -> Void) {
+    guard !exactMessages.isEmpty else {
+      completion(.failure(ChatExactMessageBridge.missingClientError()))
+      return
+    }
+    var ids = [String]()
+    for message in exactMessages {
+      guard let id = ChatSDKMessageIdentity(message: message).clientID else {
+        completion(.failure(ChatExactMessageBridge.missingClientError()))
+        return
+      }
+      ids.append(id)
+    }
+    forwardMessages(ids: ids, targets: targets, comment: comment, merged: merged,
+                    sourceConversationId: sourceConversationId, sourceConversationName: sourceConversationName,
+                    depth: depth, completion: completion)
+  }
+
+  private func bridgeExactMessage<Value>(_ message: V2NIMMessage,
+                                         completion: @escaping (Result<Value, Error>) -> Void,
+                                         operation: (String) -> Void) {
+    guard let id = ChatSDKMessageIdentity(message: message).clientID else {
+      completion(.failure(ChatExactMessageBridge.missingClientError()))
+      return
+    }
+    operation(id)
+  }
+
   func revokeMessage(message: V2NIMMessage,
                      completion: @escaping (Result<ChatOperationResult, Error>) -> Void) {
     let id = message.messageClientId ?? message.messageServerId ?? ""
@@ -198,22 +295,93 @@ public final class NEChatKitMessageOperationPerformer: ChatMessageOperationPerfo
     self.currentAccountProvider = currentAccountProvider
   }
 
+  public func deleteMessage(exactMessage: V2NIMMessage,
+                            completion: @escaping (Result<ChatOperationResult, Error>) -> Void) {
+    guard let clientID = exactMessage.messageClientId else {
+      completion(.failure(ChatExactMessageBridge.missingClientError()))
+      return
+    }
+    Self.deleteResolvedMessage(exactMessage, diagnosticID: clientID, chatRepo: chatRepo, completion: completion)
+  }
+
+  public func revokeMessage(exactMessage: V2NIMMessage,
+                            completion: @escaping (Result<ChatOperationResult, Error>) -> Void) {
+    revokeMessage(message: exactMessage, completion: completion)
+  }
+
+  public func pinMessage(exactMessage: V2NIMMessage, isPinned: Bool,
+                         completion: @escaping (Result<ChatOperationResult, Error>) -> Void) {
+    pinMessage(message: exactMessage, isPinned: isPinned, completion: completion)
+  }
+
+  public func topMessage(exactMessage: V2NIMMessage, context: ChatSessionContext,
+                         completion: @escaping (Result<ChatOperationResult, Error>) -> Void) {
+    guard context.kind == .team, let teamID = Self.teamId(from: context) else {
+      completion(.failure(Self.error(code: -6,
+        message: NEChatUIKitSwiftUIBundle.localized("failed_operation", value: "Operation failed"))))
+      return
+    }
+    Self.topResolvedMessage(exactMessage, teamId: teamID, teamRepo: teamRepo,
+                            currentAccountProvider: currentAccountProvider, completion: completion)
+  }
+
+  public func untopMessage(exactMessage: V2NIMMessage, context: ChatSessionContext,
+                           completion: @escaping (Result<ChatOperationResult, Error>) -> Void) {
+    guard let clientID = exactMessage.messageClientId else {
+      completion(.failure(Self.error(code: failedOperation,
+        message: NEChatUIKitSwiftUIBundle.localized("failed_operation", value: "Operation failed"))))
+      return
+    }
+    untopMessage(id: clientID, context: context, completion: completion)
+  }
+
+  public func unpinMessage(exactMessage: V2NIMMessage,
+                           completion: @escaping (Result<ChatOperationResult, Error>) -> Void) {
+    pinMessage(message: exactMessage, isPinned: true, completion: completion)
+  }
+
+  public func collectMessage(exactMessage: V2NIMMessage, conversationName: String,
+                             displayRow: MessageRowState?,
+                             completion: @escaping (Result<ChatOperationResult, Error>) -> Void) {
+    collectMessage(message: exactMessage, conversationName: conversationName, displayRow: displayRow, completion: completion)
+  }
+
+  public func voiceToText(exactMessage: V2NIMMessage,
+                          completion: @escaping (Result<String, Error>) -> Void) {
+    Self.voiceToTextResolvedMessage(exactMessage, chatRepo: chatRepo, completion: completion)
+  }
+
+  public func forwardMessages(exactMessages: [V2NIMMessage], targets: [ChatForwardTargetState],
+                              comment: String?, merged: Bool, sourceConversationId: String,
+                              sourceConversationName: String?, depth: Int,
+                              completion: @escaping (Result<ChatOperationResult, Error>) -> Void) {
+    forwardMessages(messages: exactMessages, targets: targets, comment: comment, merged: merged,
+                    sourceConversationId: sourceConversationId, sourceConversationName: sourceConversationName,
+                    depth: depth, completion: completion)
+  }
+
   public func deleteMessage(id: String,
                             completion: @escaping (Result<ChatOperationResult, Error>) -> Void) {
     resolveMessage(id: id) { [chatRepo] result in
       switch result {
       case .success(let message):
-        let onlyDeleteLocal = (message.messageServerId?.isEmpty ?? true) || message.messageServerId == "0"
-        chatRepo.deleteMessage(message: message, onlyDeleteLocal: onlyDeleteLocal) { error in
-          if let error {
-            NEChatSwiftUILogger.log("deleteMessage failed id=\(id) error=\(error)")
-            completion(.failure(error))
-          } else {
-            completion(.success(ChatOperationResult()))
-          }
-        }
+        Self.deleteResolvedMessage(message, diagnosticID: id, chatRepo: chatRepo, completion: completion)
       case .failure(let error):
         completion(.failure(error))
+      }
+    }
+  }
+
+  private static func deleteResolvedMessage(_ message: V2NIMMessage, diagnosticID: String,
+                                             chatRepo: ChatRepo,
+                                             completion: @escaping (Result<ChatOperationResult, Error>) -> Void) {
+    let onlyDeleteLocal = (message.messageServerId?.isEmpty ?? true) || message.messageServerId == "0"
+    chatRepo.deleteMessage(message: message, onlyDeleteLocal: onlyDeleteLocal) { error in
+      if let error {
+        NEChatSwiftUILogger.log("deleteMessage failed id=\(diagnosticID) error=\(error)")
+        completion(.failure(error))
+      } else {
+        completion(.success(ChatOperationResult()))
       }
     }
   }
@@ -355,21 +523,24 @@ public final class NEChatKitMessageOperationPerformer: ChatMessageOperationPerfo
     resolveMessage(id: id) { [teamRepo, currentAccountProvider = self.currentAccountProvider] result in
       switch result {
       case .success(let message):
-        teamRepo.topMessage(
-          message,
-          teamId: teamId,
-          currentAccountId: currentAccountProvider()
-        ) { error in
-          if let error {
-            completion(.failure(error))
-          } else {
-            var row = ChatMessageMapper.row(message: message, currentAccountId: currentAccountProvider())
-            row.isTopMessage = true
-            completion(.success(ChatOperationResult(row: row, canCloseTopMessage: true)))
-          }
-        }
+        Self.topResolvedMessage(message, teamId: teamId, teamRepo: teamRepo,
+                                currentAccountProvider: currentAccountProvider, completion: completion)
       case .failure(let error):
         completion(.failure(error))
+      }
+    }
+  }
+
+  private static func topResolvedMessage(_ message: V2NIMMessage, teamId: String, teamRepo: TeamRepo,
+                                          currentAccountProvider: @escaping () -> String?,
+                                          completion: @escaping (Result<ChatOperationResult, Error>) -> Void) {
+    teamRepo.topMessage(message, teamId: teamId, currentAccountId: currentAccountProvider()) { error in
+      if let error {
+        completion(.failure(error))
+      } else {
+        var row = ChatMessageMapper.row(message: message, currentAccountId: currentAccountProvider())
+        row.isTopMessage = true
+        completion(.success(ChatOperationResult(row: row, canCloseTopMessage: true)))
       }
     }
   }
@@ -453,20 +624,25 @@ public final class NEChatKitMessageOperationPerformer: ChatMessageOperationPerfo
     resolveMessage(id: id) { [chatRepo] result in
       switch result {
       case .success(let message):
-        chatRepo.voiceToText(message: message) { text, error in
-          if let error {
-            completion(.failure(error))
-          } else if let text = text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
-            completion(.success(text))
-          } else {
-            completion(.failure(Self.error(
-              code: -5,
-              message: NEChatUIKitSwiftUIBundle.localized("operation_to_text_failed", value: "Voice to text failed")
-            )))
-          }
-        }
+        Self.voiceToTextResolvedMessage(message, chatRepo: chatRepo, completion: completion)
       case .failure(let error):
         completion(.failure(error))
+      }
+    }
+  }
+
+  private static func voiceToTextResolvedMessage(_ message: V2NIMMessage, chatRepo: ChatRepo,
+                                                  completion: @escaping (Result<String, Error>) -> Void) {
+    chatRepo.voiceToText(message: message) { text, error in
+      if let error {
+        completion(.failure(error))
+      } else if let text = text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+        completion(.success(text))
+      } else {
+        completion(.failure(Self.error(
+          code: -5,
+          message: NEChatUIKitSwiftUIBundle.localized("operation_to_text_failed", value: "Voice to text failed")
+        )))
       }
     }
   }

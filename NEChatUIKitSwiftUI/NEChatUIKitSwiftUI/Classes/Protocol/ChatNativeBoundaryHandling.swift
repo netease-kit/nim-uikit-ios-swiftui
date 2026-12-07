@@ -117,8 +117,6 @@ public struct ChatNativeBoundaryPolicy {
       return .appBoundaryRequired(reason: "requires_swiftui_native_boundary_handler")
     case .rtc:
       return .appBoundaryRequired(reason: "rtc_call_requires_app_host")
-    case .translate:
-      return .deferred(reason: "translate_more_action_is_handled_by_chat_view_model")
     }
   }
 

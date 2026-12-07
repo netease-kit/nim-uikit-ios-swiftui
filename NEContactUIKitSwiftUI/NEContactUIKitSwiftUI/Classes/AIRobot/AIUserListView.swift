@@ -2,16 +2,20 @@
 // Use of this source code is governed by a MIT license that can be
 // found in the LICENSE file.
 
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import NEChatUIKitSwiftUI
 import NIMSDK
 import SwiftUI
 
 public struct AIUserListView: View {
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.neCommonLocalBackAction) private var localBackAction
+  @Environment(\.neAdaptiveNavigationContext) private var navigationContext
+  @Environment(\.neAdaptivePageSourceActions) private var sourceActions
   @StateObject private var viewModel: AIUserListViewModel
   @State private var route: ContactRouteRequest?
   @State private var selectedAIUser: V2NIMAIUser?
+  @State private var lifecycleID = UUID()
   private let token: ContactThemeToken
   private let onOpenChat: ((String, String) -> Void)?
 
@@ -28,14 +32,17 @@ public struct AIUserListView: View {
       ContactSubpageHeaderView(
         title: NEContactUIKitSwiftUIBundle.localized("my_ai_user", value: "My AI User"),
         token: token,
-        onBack: { dismiss() }
+        onBack: { if let localBackAction { localBackAction() } else { dismiss() } }
       )
       content
     }
     .background(token.pageBackground)
     .navigationBarBackButtonHidden(true)
     .toolbar(.hidden, for: .navigationBar)
-    .onAppear { viewModel.onAppear() }
+    .neAdaptivePageLifecycle(onAppear: { viewModel.onAppear() }, onDisappear: {})
+    .neAdaptivePageLifecycleScope(sourceActions == nil ? nil : activeNavigationContext.map {
+      .init(occurrenceID: lifecycleID, isPresented: $0.isPresented)
+    })
     .onChange(of: viewModel.pendingRoute) { pending in
       route = pending
       viewModel.consumePendingRoute()
@@ -47,7 +54,23 @@ public struct AIUserListView: View {
     }
     .navigationDestination(isPresented: routeIsPresentedBinding) {
       routeDestination
+        .environment(\.neCommonLocalBackAction, nil)
     }
+    .neAdaptiveNavigationPage(activeNavigationContext)
+  }
+
+  private var activeNavigationContext: NEAdaptiveNavigationContext? {
+    var context = navigationContext
+    context?.isPresented = navigationContext?.isPresented == true && route == nil
+    return context
+  }
+
+  private var childNavigationContext: NEAdaptiveNavigationContext? {
+    var context = navigationContext
+    context?.depth += 1
+    // 子页由自己的 mounted 决定可见性；父页被 push 覆盖后 mounted 会变 false。
+    context?.isPresented = true
+    return context
   }
 
   private var routeIsPresentedBinding: Binding<Bool> {
@@ -72,7 +95,9 @@ public struct AIUserListView: View {
           aiUser: selectedAIUser
         ),
         token: token,
-        onOpenChat: onOpenChat
+        clipboardService: NECommonClipboardServiceCenter.shared.current(),
+        onOpenChat: onOpenChat, navigationContext: childNavigationContext,
+        onOpenBotSubSessionList: nil
       )
       .toolbar(.hidden, for: .tabBar)
     } else {

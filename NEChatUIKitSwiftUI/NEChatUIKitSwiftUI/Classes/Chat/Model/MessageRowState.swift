@@ -502,6 +502,8 @@ public enum ChatMediaPreviewKind: String, Equatable {
 }
 
 public struct ChatMediaPreviewState: Equatable, Identifiable {
+  public var presentationIdentity: String? = nil
+  public var uiID: String { presentationIdentity ?? id }
   public var id: String
   public var kind: ChatMediaPreviewKind
   public var media: MessageMediaState
@@ -521,11 +523,13 @@ public struct ChatMediaPreviewState: Equatable, Identifiable {
   }
 
   public static func == (lhs: ChatMediaPreviewState, rhs: ChatMediaPreviewState) -> Bool {
-    lhs.id == rhs.id
+    lhs.id == rhs.id && lhs.presentationIdentity == rhs.presentationIdentity
   }
 }
 
 public struct ChatMediaItem: Equatable, Identifiable {
+  public var presentationIdentity: String? = nil
+  public var uiID: String { presentationIdentity ?? id }
   public var id: String
   public var media: MessageMediaState
   public var kind: ChatMediaPreviewKind
@@ -643,6 +647,10 @@ public struct MessageTopicReferState: Equatable {
 
 public struct MessageRowState: Identifiable, Equatable {
   public var id: String
+  /// Optional rendering identity. The public business/SDK-facing `id` is unchanged.
+  public internal(set) var presentationIdentity: String? = nil
+  public var uiID: String { presentationIdentity ?? id }
+  var sourceProvenance = ChatMessageSourceProvenance()
   public var serverId: String?
   public var conversationId: String?
   public var senderId: String?

@@ -51,17 +51,12 @@ public enum ChatMoreActionPolicy {
       return true
     case .rtc:
       return isRTCActionVisible(context: context, config: config)
-    case .translate:
-      return isTranslateActionVisible()
     }
   }
 
   private static func isActionEnabled(_ action: ChatMoreAction,
                                       context: ChatSessionContext,
                                       config: ChatSwiftUIConfig) -> Bool {
-    if action == .translate {
-      return true
-    }
     switch config.nativeBoundaryPolicy.disposition(for: action, context: context) {
     case .deferred:
       return false
@@ -70,23 +65,18 @@ public enum ChatMoreActionPolicy {
     }
   }
 
-  private static func isTranslateActionVisible() -> Bool {
-    guard IMKitConfigCenter.shared.enableAIUser,
-          let accountId = NEAIUserManager.shared.getAITranslateUser()?.accountId else {
-      return false
-    }
-    return !accountId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-  }
-
   private static func isRTCActionVisible(context: ChatSessionContext,
                                          config: ChatSwiftUIConfig) -> Bool {
     guard context.kind == .p2p else {
       return false
     }
 
+    // 与 Swift 版一致：App 宿主已接 CallKit（已链接/已注册）即展示入口，
+    // 不再要求必须同时实现 SwiftUI 边界处理器，避免升级后入口消失。
     let hasSwiftUIHost = config.nativeBoundaryHandler != nil &&
       config.callInteractionHandler != nil
-    guard hasSwiftUIHost ||
+    let hasLinkedCallKit = NSClassFromString("NERtcCallUIKit") != nil
+    guard hasSwiftUIHost || hasLinkedCallKit ||
       NEChatKitClient.instance.isServiceRegistered("NERtcCallUIKit") else {
       return false
     }

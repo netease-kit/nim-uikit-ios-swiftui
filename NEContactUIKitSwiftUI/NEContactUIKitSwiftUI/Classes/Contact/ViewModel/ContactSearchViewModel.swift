@@ -6,7 +6,7 @@ import Combine
 import Foundation
 import NEChatUIKitSwiftUI
 import NEChatKit
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import NIMSDK
 
 @MainActor
@@ -87,16 +87,26 @@ public final class ContactSearchViewModel: ObservableObject {
 
   public func select(_ row: ContactSearchRowState,
                      completion: @escaping (ContactRouteRequest) -> Void) {
+    select(row, mayHandleResult: nil, didFinish: nil, completion: completion)
+  }
+
+  func select(_ row: ContactSearchRowState,
+              mayHandleResult: (() -> Bool)?, didFinish: (() -> Void)?,
+              completion: @escaping (ContactRouteRequest) -> Void) {
     guard row.targetKind == .team else {
+      defer { didFinish?() }
+      guard mayHandleResult?() != false else { return }
       completion(row.route)
       return
     }
 
     teamRepo.getTeamInfo(row.targetId) { [weak self] team, error in
       Task { @MainActor in
+        defer { didFinish?() }
         guard let self else {
           return
         }
+        guard mayHandleResult?() != false else { return }
         if let error {
           let message = NEContactErrorMessageMapper.message(
             for: error,
@@ -155,11 +165,20 @@ public final class ContactSearchViewModel: ObservableObject {
             !NEFriendUserCache.shared.isBlockAccount(accountId) else {
         return nil
       }
-      let title = friend.showName(true) ?? accountId
-      let titleRange = highlightRange(in: title, keyword: keyword)
-      let accountRange = highlightRange(in: accountId, keyword: keyword)
-      guard titleRange != nil || accountRange != nil else {
+      guard let result = NETeamMemberSearchMatcher.result(
+        keyword: keyword,
+        teamNick: nil,
+        friendAlias: friend.friend?.alias,
+        userNickname: friend.user?.name,
+        accountId: accountId
+      ) else {
         return nil
+      }
+      let title = result.primaryDisplayText
+      let subtitle = result.secondaryDisplayText
+      let titleRange = stringRange(result.primaryDisplayMatchRange, in: title)
+      let subtitleRange = result.secondaryDisplayText.flatMap {
+        stringRange(result.secondaryDisplayMatchRange, in: $0)
       }
       guard let conversationId = V2NIMConversationIdUtil.p2pConversationId(accountId) else {
         return nil
@@ -171,9 +190,9 @@ public final class ContactSearchViewModel: ObservableObject {
         targetId: accountId,
         targetKind: .p2p,
         title: title,
-        subtitle: accountId,
+        subtitle: subtitle,
         highlightedTitleRange: titleRange,
-        highlightedSubtitleRange: accountRange,
+        highlightedSubtitleRange: subtitleRange,
         avatar: ContactSearchAvatarState(
           imageURL: NECommonAvatarDisplayResolver.url(from: friend.user?.avatar),
           initials: friend.showName(false) ?? accountId,
@@ -183,32 +202,36 @@ public final class ContactSearchViewModel: ObservableObject {
     }
     .sorted { $0.title.localizedCompare($1.title) == .orderedAscending }
 
-    let teamRows = teams.compactMap { team -> ContactSearchRowState? in
-      let title = team.getShowName()
-      let titleRange = highlightRange(in: title, keyword: keyword)
-      guard titleRange != nil else {
-        return nil
-      }
-      guard let conversationId = V2NIMConversationIdUtil.teamConversationId(team.teamId) else {
-        return nil
-      }
-      let section: ContactSearchSectionKind = team.isDisscuss() ? .discussion : .senior
-      return ContactSearchRowState(
-        id: "\(section.rawValue).\(team.teamId)",
-        section: section,
-        conversationId: conversationId,
-        targetId: team.teamId,
-        targetKind: .team,
-        title: title,
-        highlightedTitleRange: titleRange,
-        avatar: ContactSearchAvatarState(
-          imageURL: NECommonAvatarDisplayResolver.url(from: team.avatar),
-          initials: team.getShortName(),
-          hashID: team.teamId
+    let teamRows = teams
+      .sorted { $0.name.localizedCompare($1.name) == .orderedAscending }
+      .compactMap { team -> ContactSearchRowState? in
+        guard let result = NETeamMemberSearchMatcher.displayResult(
+          keyword: keyword,
+          text: team.name
+        ) else {
+          return nil
+        }
+        let title = result.primaryDisplayText
+        let titleRange = stringRange(result.primaryDisplayMatchRange, in: title)
+        guard let conversationId = V2NIMConversationIdUtil.teamConversationId(team.teamId) else {
+          return nil
+        }
+        let section: ContactSearchSectionKind = team.isDisscuss() ? .discussion : .senior
+        return ContactSearchRowState(
+          id: "\(section.rawValue).\(team.teamId)",
+          section: section,
+          conversationId: conversationId,
+          targetId: team.teamId,
+          targetKind: .team,
+          title: title,
+          highlightedTitleRange: titleRange,
+          avatar: ContactSearchAvatarState(
+            imageURL: NECommonAvatarDisplayResolver.url(from: team.avatar),
+            initials: team.getShortName(),
+            hashID: team.teamId
+          )
         )
-      )
-    }
-    .sorted { $0.title.localizedCompare($1.title) == .orderedAscending }
+      }
 
     let discussionRows = teamRows.filter { $0.section == .discussion }
     let seniorRows = teamRows.filter { $0.section == .senior }
@@ -237,11 +260,11 @@ public final class ContactSearchViewModel: ObservableObject {
     sections = nextSections
   }
 
-  private func highlightRange(in text: String?,
-                              keyword: String) -> Range<String.Index>? {
-    guard let text, !text.isEmpty, !keyword.isEmpty else {
+  private func stringRange(_ range: NSRange, in text: String) -> Range<String.Index>? {
+    guard range.location != NSNotFound,
+          NSMaxRange(range) <= (text as NSString).length else {
       return nil
     }
-    return text.range(of: keyword, options: [.caseInsensitive, .diacriticInsensitive])
+    return Range(range, in: text)
   }
 }

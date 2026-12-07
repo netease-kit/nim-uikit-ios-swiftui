@@ -2,7 +2,7 @@
 // Use of this source code is governed by a MIT license that can be
 // found in the LICENSE file.
 
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import SwiftUI
 
 struct ConversationHeaderView: View {
@@ -11,11 +11,13 @@ struct ConversationHeaderView: View {
   let token: ConversationThemeToken
   let onSearch: () -> Void
   let onAdd: () -> Void
+  /// 折叠屏展开竖屏由侧栏承载头部动作，页内按钮让位，避免落在系统侧边状态区下。
+  var hidesNavigationActions = false
 
   var body: some View {
     HStack(spacing: 12) {
       if config.showTitleBarLeftIcon {
-        Image("brand_yunxin", bundle: NECommonUIKitSwiftUIBundle.bundle)
+        Image("brand_yunxin", bundle: NEBaseUIKitSwiftUIBundle.bundle)
           .renderingMode(.original)
           .resizable()
           .scaledToFit()
@@ -30,9 +32,9 @@ struct ConversationHeaderView: View {
 
       Spacer(minLength: 8)
 
-      if showsNavigationSearchButton {
+      if showsNavigationSearchButton, !hidesNavigationActions {
         Button(action: onSearch) {
-          Image("nav_search", bundle: NECommonUIKitSwiftUIBundle.bundle)
+          Image("nav_search", bundle: NEBaseUIKitSwiftUIBundle.bundle)
             .renderingMode(.original)
             .resizable()
             .scaledToFit()
@@ -44,9 +46,9 @@ struct ConversationHeaderView: View {
         .accessibilityLabel(NEConversationUIKitSwiftUIBundle.localized("search", value: "Search"))
       }
 
-      if config.showTitleBarRightIcon {
+      if config.showTitleBarRightIcon, !hidesNavigationActions {
         Button(action: onAdd) {
-          Image("nav_add", bundle: NECommonUIKitSwiftUIBundle.bundle)
+          Image("nav_add", bundle: NEBaseUIKitSwiftUIBundle.bundle)
             .renderingMode(.original)
             .resizable()
             .scaledToFit()

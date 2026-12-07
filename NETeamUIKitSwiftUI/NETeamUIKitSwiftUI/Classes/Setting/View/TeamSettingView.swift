@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 import NEChatKit
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import SwiftUI
 
 public struct TeamSettingView: View {
@@ -84,13 +84,13 @@ public struct TeamSettingView: View {
       )
     }
     .navigationDestination(isPresented: pushedRouteIsPresentedBinding) {
-      pushedRouteDestination
+      pushedRouteDestination.neAdaptiveChildNavigationPage()
     }
     .navigationDestination(isPresented: pushedHostRouteIsPresentedBinding) {
-      pushedHostRouteDestination
+      pushedHostRouteDestination.neAdaptiveChildNavigationPage()
     }
     .navigationDestination(isPresented: pushedMemberProfileIsPresentedBinding) {
-      pushedMemberProfileDestination
+      pushedMemberProfileDestination.neAdaptiveChildNavigationPage()
     }
     .onChange(of: viewModel.state.route?.id) { _ in
       Self.trace(
@@ -535,7 +535,7 @@ public struct TeamSettingView: View {
       }
       identifierCopyToast = NECommonToastState(
         textKey: "copy_success",
-        fallbackText: NECommonUIKitSwiftUIBundle.localized("copy_success", fallback: "Copied!"),
+        fallbackText: NEBaseUIKitSwiftUIBundle.localized("copy_success", fallback: "Copied!"),
         level: .success
       )
     }
@@ -580,7 +580,9 @@ public struct TeamSettingView: View {
 
     return NECommonDialogState(
       id: "teamSettingDestructiveAction",
-      title: confirmationTitle,
+      // 对齐 Swift showAlert(message:)：标题「提示」+ message 为确认问句。
+      title: NETeamUIKitSwiftUIBundle.localized(NETeamLocalizableKey.remind, value: "Tip"),
+      message: confirmationTitle,
       presentationStyle: .alert,
       actions: [
         NECommonDialogAction(
@@ -605,7 +607,8 @@ public struct TeamSettingView: View {
     }
     return NECommonDialogState(
       id: "teamSettingRemoteTeamDismissed",
-      title: NETeamUIKitSwiftUIBundle.localized(
+      title: NETeamUIKitSwiftUIBundle.localized(NETeamLocalizableKey.remind, value: "Tip"),
+      message: NETeamUIKitSwiftUIBundle.localized(
         NETeamLocalizableKey.teamHasBeenRemoved,
         value: "This group is disbanded"
       ),

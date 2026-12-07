@@ -12,6 +12,8 @@ public struct ChatToastState: Identifiable, Equatable {
     case error
   }
 
+  var presentationTarget: ChatToastPresentationTarget?
+
   public let id: UUID
   public var message: String
   public var style: Style
@@ -22,5 +24,39 @@ public struct ChatToastState: Identifiable, Equatable {
     self.id = id
     self.message = message
     self.style = style
+  }
+
+  public static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.id == rhs.id && lhs.message == rhs.message && lhs.style == rhs.style
+  }
+}
+
+/// UI provenance only; the original toast remains the sole message authority.
+struct ChatToastOrigin: Equatable, Sendable {
+  let dialogOccurrenceID: UUID
+  let sourceOccurrenceID: UUID
+  let continuationEpoch: UUID
+}
+
+enum ChatToastPresentationTarget: Equatable, Sendable {
+  case window(ChatToastOrigin)
+  case sourceCenter(ChatToastOrigin, endsRenameFocus: Bool)
+
+  var origin: ChatToastOrigin {
+    switch self {
+    case let .window(origin), let .sourceCenter(origin, _): return origin
+    }
+  }
+
+  var duration: TimeInterval {
+    switch self {
+    case .window: return 3
+    case .sourceCenter: return 2
+    }
+  }
+
+  var endsRenameFocus: Bool {
+    if case let .sourceCenter(_, endsFocus) = self { return endsFocus }
+    return false
   }
 }

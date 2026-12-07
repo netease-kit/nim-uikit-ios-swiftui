@@ -323,6 +323,8 @@ public final class TeamManageViewModel: ObservableObject {
       option = previous.atAllPermission
     case .topMessage:
       option = previous.topMessagePermission
+    @unknown default:
+      return
     }
     applyPermission(option, kind: kind, snapshot: &snapshot)
     apply(snapshot)
@@ -339,6 +341,8 @@ public final class TeamManageViewModel: ObservableObject {
       return snapshot.atAllPermission
     case .topMessage:
       return snapshot.topMessagePermission
+    @unknown default:
+      return snapshot.editTeamInfoPermission
     }
   }
 
@@ -492,6 +496,8 @@ public final class TeamManageViewModel: ObservableObject {
       snapshot.atAllPermission = option
     case .topMessage:
       snapshot.topMessagePermission = option
+    @unknown default:
+      return
     }
   }
 
@@ -500,6 +506,8 @@ public final class TeamManageViewModel: ObservableObject {
     case .all:
       return NETeamUIKitSwiftUIBundle.localized(NETeamLocalizableKey.teamAll, value: "Everyone")
     case .ownerAndManager:
+      return NETeamUIKitSwiftUIBundle.localized(NETeamLocalizableKey.teamOwnerAndManager, value: "Owner & Admin")
+    @unknown default:
       return NETeamUIKitSwiftUIBundle.localized(NETeamLocalizableKey.teamOwnerAndManager, value: "Owner & Admin")
     }
   }

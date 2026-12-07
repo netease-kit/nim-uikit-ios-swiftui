@@ -28,6 +28,8 @@ public enum NETeamMemberDisplayScope: Equatable {
       self = .all
     case .managers:
       self = .managers
+    @unknown default:
+      self = .all
     }
   }
 }

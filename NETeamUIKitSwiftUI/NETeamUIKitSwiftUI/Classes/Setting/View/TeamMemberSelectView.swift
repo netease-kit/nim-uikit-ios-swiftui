@@ -3,12 +3,17 @@
 // found in the LICENSE file.
 
 import NEChatKit
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import SwiftUI
 
 public struct TeamMemberSelectView: View {
   @Environment(\.dismiss) private var dismiss
   @StateObject private var viewModel: TeamMemberSelectViewModel
+  @State private var topVisibleMemberID: String?
+  @State private var memberOrderSnapshot = [String]()
+  @State private var searchStartVisibleMemberID: String?
+  @State private var appliedSearchKeyword = ""
+  @State private var isApplyingSearchChange = false
   private let token: NETeamThemeToken
   private let style: NETeamSwiftUIStyleMode
   private let teamType: NETeamSwiftUITeamType
@@ -42,10 +47,21 @@ public struct TeamMemberSelectView: View {
             dismiss()
           },
           trailingWidth: 90,
-          showsSeparator: false
+          showsSeparator: false,
+          adaptiveActions: [
+            NEAdaptiveNavigationAction(
+              label: NECommonNavigationAction(id: "confirm", title: confirmTitle),
+              isEnabled: !viewModel.state.isSubmitting
+                && !viewModel.state.isLoadingMembers
+                && viewModel.state.memberLoadErrorMessage == nil,
+              perform: { viewModel.submit() }
+            )
+          ]
         ) {
           Button {
-            guard !viewModel.state.isSubmitting else {
+            guard !viewModel.state.isSubmitting,
+                  !viewModel.state.isLoadingMembers,
+                  viewModel.state.memberLoadErrorMessage == nil else {
               return
             }
             viewModel.submit()
@@ -58,8 +74,16 @@ public struct TeamMemberSelectView: View {
               .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
           }
           .buttonStyle(.plain)
-          .disabled(viewModel.state.isSubmitting)
-          .opacity(viewModel.state.isSubmitting ? 0.45 : 1)
+          .disabled(
+            viewModel.state.isSubmitting
+              || viewModel.state.isLoadingMembers
+              || viewModel.state.memberLoadErrorMessage != nil
+          )
+          .opacity(
+            viewModel.state.isSubmitting
+              || viewModel.state.isLoadingMembers
+              || viewModel.state.memberLoadErrorMessage != nil ? 0.45 : 1
+          )
           .accessibilityIdentifier("confirm")
         }
 
@@ -104,42 +128,163 @@ public struct TeamMemberSelectView: View {
     case .loaded:
       VStack(spacing: 10) {
         searchField
-        if viewModel.state.visibleMembers.isEmpty {
-          emptyView
-        } else {
-          ScrollView {
-            LazyVStack(spacing: 0) {
-              ForEach(viewModel.state.visibleMembers) { member in
-                Button {
-                  viewModel.toggle(member)
-                } label: {
-                  TeamMemberRowView(
-                    member: member,
-                    token: token,
-                    showsOwnerBadge: false,
-                    style: style,
-                    teamType: teamType,
-                    displayScope: .selection,
-                    config: config
-                  ) {
-                    NETeamCommonPresentation.selectionIndicator(
-                      isSelected: viewModel.state.selectedAccountIds.contains(member.accountId),
-                      token: token
-                    )
-                  }
-                }
-                .buttonStyle(.plain)
-                if member.id != viewModel.state.visibleMembers.last?.id {
-                  NETeamCommonPresentation.separator(token: token, leadingInset: 68)
-                }
-              }
-            }
-            .padding(.bottom, 12)
+        ZStack(alignment: .top) {
+          memberList
+          if viewModel.state.visibleMembers.isEmpty,
+             !viewModel.state.isLoadingMembers,
+             viewModel.state.memberLoadErrorMessage == nil {
+            emptyView
+              .allowsHitTesting(false)
           }
-          .scrollDismissesKeyboard(.immediately)
         }
       }
       .padding(.top, 10)
+    }
+  }
+
+  private var memberList: some View {
+    ScrollViewReader { proxy in
+      ScrollView {
+        LazyVStack(spacing: 0) {
+          ForEach(viewModel.state.visibleMembers) { member in
+            Button {
+              viewModel.toggle(member)
+            } label: {
+              TeamMemberRowView(
+                member: member,
+                token: token,
+                showsOwnerBadge: false,
+                style: style,
+                teamType: teamType,
+                displayScope: .selection,
+                config: config,
+                searchKeyword: viewModel.state.searchText
+              ) {
+                NETeamCommonPresentation.selectionIndicator(
+                  isSelected: viewModel.state.selectedAccountIds.contains(member.accountId),
+                  token: token
+                )
+              }
+            }
+            .buttonStyle(.plain)
+            .neTeamVisibleMemberFrame(
+              accountId: member.accountId,
+              coordinateSpace: Self.memberScrollSpace
+            )
+            if member.id != viewModel.state.visibleMembers.last?.id {
+              NETeamCommonPresentation.separator(token: token, leadingInset: 68)
+            }
+          }
+          memberLoadStatusView
+        }
+        .padding(.bottom, 12)
+      }
+      .coordinateSpace(name: Self.memberScrollSpace)
+      .onPreferenceChange(NETeamVisibleMemberFramePreferenceKey.self) { frames in
+        updateTopVisibleMember(with: frames)
+      }
+      .onChange(of: viewModel.state.visibleMembers.map(\.accountId)) { accountIds in
+        if !isApplyingSearchChange {
+          restoreMemberAnchorIfNeeded(
+            previousAccountIds: memberOrderSnapshot,
+            currentAccountIds: accountIds,
+            visibleAccountIds: Set(viewModel.state.visibleMembers.map(\.accountId)),
+            proxy: proxy
+          )
+        }
+        memberOrderSnapshot = accountIds
+      }
+      .onChange(of: viewModel.state.searchText) { searchText in
+        let normalizedKeyword = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard normalizedKeyword != appliedSearchKeyword else { return }
+        let wasSearching = !appliedSearchKeyword.isEmpty
+        let isSearching = !normalizedKeyword.isEmpty
+        isApplyingSearchChange = true
+        if !wasSearching, isSearching {
+          searchStartVisibleMemberID = topVisibleMemberID ?? viewModel.state.members.first?.accountId
+        }
+        let targetID: String?
+        if wasSearching, !isSearching {
+          targetID = searchStartVisibleMemberID
+          searchStartVisibleMemberID = nil
+        } else {
+          targetID = viewModel.state.visibleMembers.first?.accountId
+        }
+        appliedSearchKeyword = normalizedKeyword
+        DispatchQueue.main.async {
+          if let targetID {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+              proxy.scrollTo(targetID, anchor: .top)
+            }
+          }
+          isApplyingSearchChange = false
+        }
+      }
+      .onAppear {
+        if memberOrderSnapshot.isEmpty {
+          memberOrderSnapshot = viewModel.state.visibleMembers.map(\.accountId)
+        }
+        appliedSearchKeyword = viewModel.state.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+      }
+      .transaction { transaction in
+        transaction.animation = nil
+      }
+      .scrollDismissesKeyboard(.immediately)
+    }
+  }
+
+  @ViewBuilder
+  private var memberLoadStatusView: some View {
+    if viewModel.state.isLoadingMembers {
+      ProgressView()
+        .tint(token.accent)
+        .frame(maxWidth: .infinity, minHeight: 44)
+    } else if let message = viewModel.state.memberLoadErrorMessage {
+      Button {
+        viewModel.load()
+      } label: {
+        HStack(spacing: 8) {
+          Image(systemName: "arrow.clockwise")
+          Text(message)
+            .lineLimit(2)
+        }
+        .font(.system(size: 14))
+        .foregroundStyle(token.accent)
+        .frame(maxWidth: .infinity, minHeight: 44)
+      }
+      .buttonStyle(.plain)
+    }
+  }
+
+  private func updateTopVisibleMember(with frames: [NETeamVisibleMemberFrame]) {
+    topVisibleMemberID = frames
+      .filter { $0.frame.maxY > 0 }
+      .min { $0.frame.minY < $1.frame.minY }?
+      .accountId
+  }
+
+  private func restoreMemberAnchorIfNeeded(previousAccountIds: [String],
+                                           currentAccountIds: [String],
+                                           visibleAccountIds: Set<String>,
+                                           proxy: ScrollViewProxy) {
+    guard let anchor = topVisibleMemberID,
+          visibleAccountIds.contains(anchor),
+          let previousIndex = previousAccountIds.firstIndex(of: anchor),
+          let currentIndex = currentAccountIds.firstIndex(of: anchor) else {
+      return
+    }
+    guard previousIndex != currentIndex else {
+      return
+    }
+    DispatchQueue.main.async {
+      guard !isApplyingSearchChange else { return }
+      var transaction = Transaction()
+      transaction.disablesAnimations = true
+      withTransaction(transaction) {
+        proxy.scrollTo(anchor, anchor: .top)
+      }
     }
   }
 
@@ -167,7 +312,8 @@ public struct TeamMemberSelectView: View {
 
   private var confirmTitle: String {
     let count = viewModel.state.selectedAccountIds.count
-    guard count > 0 else {
+    // 单选场景人数恒为 1，不展示计数；多选保持「确定(n)」。
+    guard viewModel.state.selectionLimit > 1, count > 0 else {
       return NETeamUIKitSwiftUIBundle.localized("sure", value: "OK")
     }
     return "\(NETeamUIKitSwiftUIBundle.localized("sure", value: "OK"))(\(count))"
@@ -181,4 +327,6 @@ public struct TeamMemberSelectView: View {
     }
     return style == .fun ? FunTeamThemeToken.default : NormalTeamThemeToken.default
   }
+
+  private static let memberScrollSpace = "teamMemberSelect"
 }

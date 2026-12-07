@@ -2,13 +2,20 @@
 // Use of this source code is governed by a MIT license that can be
 // found in the LICENSE file.
 
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import NEChatUIKitSwiftUI
+import NIMSDK
 import SwiftUI
 
 public struct ContactTeamListView: View {
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.neCommonLocalBackAction) private var localBackAction
+  @Environment(\.neAdaptiveNavigationContext) private var navigationContext
+  @Environment(\.neAdaptivePageSourceActions) private var sourceActions
+  @Environment(\.neChatOwnedPresentationActions) private var ownedActions
   @StateObject private var viewModel: ContactTeamListViewModel
+  @State private var sourceHostID = UUID()
+  @State private var sourceLifecycleID = UUID()
   private let token: ContactThemeToken
   private let onOpenTeamChat: (String, String) -> Void
 
@@ -25,14 +32,21 @@ public struct ContactTeamListView: View {
       ContactSubpageHeaderView(
         title: NEContactUIKitSwiftUIBundle.localized("my_teams", value: "My Groups"),
         token: token,
-        onBack: { dismiss() }
+        onBack: { if let localBackAction { localBackAction() } else { dismiss() } }
       )
       content
     }
     .background(token.pageBackground)
     .navigationBarBackButtonHidden(true)
     .toolbar(.hidden, for: .navigationBar)
-    .onAppear { viewModel.onAppear() }
+    .neAdaptivePageLifecycle(onAppear: {
+      viewModel.onAppear()
+      sourceHostID = UUID()
+      sourceActions?.appear(sourceHostID)
+    }, onDisappear: { sourceActions?.hide(sourceHostID) })
+    .neAdaptivePageLifecycleScope(sourceActions == nil ? nil : navigationContext.map {
+      .init(occurrenceID: sourceLifecycleID, isPresented: $0.isPresented)
+    })
   }
 
   @ViewBuilder
@@ -58,12 +72,22 @@ public struct ContactTeamListView: View {
               ContactRowView(entry: row, token: token)
                 .onTapGesture {
                   guard let teamId = row.accountId else { return }
-                  onOpenTeamChat(teamId, row.title)
+                  openTeamChat(teamID: teamId, title: row.title)
                 }
             }
           }
         }
       }
     }
+  }
+
+  private func openTeamChat(teamID: String, title: String) {
+    guard let ownedActions else { onOpenTeamChat(teamID, title); return }
+    guard let source = sourceActions?.capture(sourceHostID) else { return }
+    defer { source.finish() }
+    guard source.isCurrent(),
+          let conversationID = V2NIMConversationIdUtil.teamConversationId(teamID) else { return }
+    _ = ownedActions.open(source, .teamChat(.init(kind: .team,
+      conversationId: conversationID, title: title, sessionId: teamID, sessionName: title)))
   }
 }

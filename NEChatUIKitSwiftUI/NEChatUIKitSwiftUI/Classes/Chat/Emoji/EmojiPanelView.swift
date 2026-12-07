@@ -2,7 +2,7 @@
 // Use of this source code is governed by a MIT license that can be
 // found in the LICENSE file.
 
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import SwiftUI
 
 public struct EmojiPanelView: View {
@@ -92,7 +92,7 @@ public struct EmojiPanelView: View {
         .font(.system(size: 14))
         .foregroundColor(token.primaryButtonTextColor)
         .frame(width: sendButtonSize.width, height: sendButtonSize.height)
-        .background(NEUIKitSwiftUIStyle.ColorToken.normalTheme)
+        .background(token.accentColor)
     }
     .buttonStyle(.plain)
     .accessibilityIdentifier("id.emojiSend")

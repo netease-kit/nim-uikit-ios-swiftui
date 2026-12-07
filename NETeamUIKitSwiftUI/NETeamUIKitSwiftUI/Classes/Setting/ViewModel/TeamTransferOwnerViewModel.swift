@@ -127,9 +127,13 @@ public final class TeamTransferOwnerViewModel: ObservableObject {
       return
     }
     state.filteredMembers = state.members.filter { member in
-      member.displayName.localizedCaseInsensitiveContains(keyword) ||
-        member.accountId.localizedCaseInsensitiveContains(keyword) ||
-        (member.teamNick?.localizedCaseInsensitiveContains(keyword) == true)
+      NETeamMemberSearchMatcher.matches(
+        keyword: keyword,
+        teamNick: member.teamNick,
+        friendAlias: member.friendAlias,
+        userNickname: member.userNickname,
+        accountId: member.accountId
+      )
     }
   }
 

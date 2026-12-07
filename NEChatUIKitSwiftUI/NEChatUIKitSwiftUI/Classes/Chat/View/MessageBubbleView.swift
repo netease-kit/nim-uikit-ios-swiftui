@@ -6,13 +6,16 @@ import AVFoundation
 import Foundation
 import ImageIO
 import NEChatKit
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import SwiftUI
+import class UIKit.UIFont
 import class UIKit.UIImage
 
 public struct MessageBubbleView: View {
     @State private var suppressNextBodyTap = false
     @State private var bodyLongPressTapSuppressionGeneration = 0
+    @State private var suppressNextBodyLongPress = false
+    @State private var resolvedMediaSize: CGSize?
 
     public var row: MessageRowState
     public var token: ChatThemeToken
@@ -51,8 +54,8 @@ public struct MessageBubbleView: View {
 	                onOpenURL: @escaping (URL, String, ChatURLInteractionSource, MessageRowState) -> Void = { _, _, _, _ in },
 	                onReadReceiptTap: ((MessageRowState) -> Void)? = nil,
 	                onResendTap: @escaping (MessageRowState) -> Void = { _ in },
-	                onBodyTap: @escaping (MessageRowState) -> Void = { _ in },
-	                onBodyLongPress: @escaping (MessageRowState) -> Void = { _ in },
+                onBodyTap: @escaping (MessageRowState) -> Void = { _ in },
+                onBodyLongPress: @escaping (MessageRowState) -> Void = { _ in },
 	                isMultiSelecting: Bool = false,
 	                isTextSelectionActive: Bool = false,
 	                onTextSelectionChange: @escaping (MessageRowState, String?, Bool) -> Void = { _, _, _ in },
@@ -88,6 +91,8 @@ public struct MessageBubbleView: View {
         Group {
             if isFunRevokeMessage {
                 funRevokeContent
+            } else if isNormalRevokeMessage {
+                normalRevokeContent
             } else {
                 regularMessageContent
             }
@@ -127,27 +132,26 @@ public struct MessageBubbleView: View {
 
     private var funRevokeContent: some View {
         HStack(spacing: 8) {
-            if case .revoke = row.content {
-                Text(funRevokeText)
-                    .font(.system(size: 14))
-                    .foregroundColor(token.secondaryTextColor)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .layoutPriority(1)
-
-                if showsReeditAction {
-                    Button {
-                        onReedit(row)
-                    } label: {
-                        Text(NEChatUIKitSwiftUIBundle.localized("message_reedit", value: "Edit"))
-                            .font(.system(size: 14))
-                            .foregroundColor(token.accentColor)
-                    }
-                    .buttonStyle(.plain)
+            systemMessageText(funRevokeText)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .layoutPriority(1)
+            if showsReeditAction {
+                Button {
+                    onReedit(row)
+                } label: {
+                    Text(NEChatUIKitSwiftUIBundle.localized("message_reedit", value: "Edit"))
+                        .font(.system(size: 14))
+                        .foregroundColor(token.accentColor)
                 }
+                .buttonStyle(.plain)
             }
         }
-        .frame(maxWidth: .infinity, minHeight: 16, alignment: .center)
+        .frame(maxWidth: .infinity, minHeight: token.minBubbleHeight, alignment: .center)
+    }
+
+    private var normalRevokeContent: some View {
+        regularMessageContent
     }
 
     @ViewBuilder
@@ -214,27 +218,27 @@ public struct MessageBubbleView: View {
             }
 
             HStack(alignment: .top, spacing: 7) {
-                bubbleContent
+                bubbleColumn
                 aiStreamActions
                 aiRegenButton
             }
         }
     }
 
-    @inline(never)
-    private var bubbleContent: AnyView {
-        if token.styleMode == .fun, let reply = row.reply {
-            let primaryContent = primaryBubbleContent
-            let replyContent = replyPreview(reply)
-            return AnyView(VStack(alignment: row.direction == .outgoing ? .trailing : .leading, spacing: 0) {
-                primaryContent
-                replyContent
-                    .padding(.top, 8)
-                    .padding(.leading, row.direction == .incoming ? token.funMargin : 0)
-                    .padding(.trailing, row.direction == .outgoing ? token.funMargin : 0)
-            })
+    /// Fun/WeChat keeps the reply preview outside the primary message surface.
+    @ViewBuilder
+    private var bubbleColumn: some View {
+        VStack(alignment: row.direction == .outgoing ? .trailing : .leading, spacing: 0) {
+            primaryBubbleContent
+            if token.styleMode == .fun {
+                if let reply = row.reply {
+                    replyPreview(reply)
+                        .padding(.top, 8)
+                        .padding(.leading, row.direction == .incoming ? token.funMargin : 0)
+                        .padding(.trailing, row.direction == .outgoing ? token.funMargin : 0)
+                }
+            }
         }
-        return primaryBubbleContent
     }
 
     @inline(never)
@@ -245,11 +249,7 @@ public struct MessageBubbleView: View {
         let trailingReeditContent = primaryTrailingReeditContent()
         return AnyView(VStack(alignment: .leading, spacing: 8) {
             replyContent
-            messageContent
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    handleBodyTap()
-                }
+            messageContentInteraction(messageContent)
             voiceContent
             trailingReeditContent
         }
@@ -257,7 +257,7 @@ public struct MessageBubbleView: View {
         .padding(.trailing, bubbleTrailingPadding)
         .padding(.vertical, bubbleVerticalPadding)
         .frame(width: bubbleContentWidth,
-               height: customLayout?.contentSize?.height,
+               height: bubbleContentHeight,
                alignment: .leading)
         .frame(minWidth: minBubbleContentWidth, alignment: .leading)
         .frame(minHeight: customLayout?.minContentHeight, alignment: .leading)
@@ -265,10 +265,23 @@ public struct MessageBubbleView: View {
         .background(bubbleBackground)
         .clipShape(bubbleClipShape)
         .overlay(selectionOverlay)
-        .contentShape(bubbleContentShape)
-        .onLongPressGesture(minimumDuration: 0.35) {
-            handleBodyLongPress()
-        })
+        )
+    }
+
+    private var bubbleContentHeight: CGFloat? {
+        customLayout?.contentSize?.height
+    }
+
+    @ViewBuilder
+    private func messageContentInteraction(_ content: AnyView) -> some View {
+        content
+            .contentShape(Rectangle())
+            .onTapGesture {
+                handleBodyTap()
+            }
+            .onLongPressGesture(minimumDuration: 0.35) {
+                handleBodyLongPress()
+            }
     }
 
     @inline(never)
@@ -331,6 +344,9 @@ public struct MessageBubbleView: View {
     }
 
     private func handleBodyLongPress() {
+        guard !suppressNextBodyLongPress else {
+            return
+        }
         bodyLongPressTapSuppressionGeneration += 1
         let generation = bodyLongPressTapSuppressionGeneration
         suppressNextBodyTap = true
@@ -386,6 +402,9 @@ public struct MessageBubbleView: View {
 
     private var usesBubbleChromePadding: Bool {
         if case .audio = row.content {
+            return false
+        }
+        if case .call = row.content {
             return false
         }
         guard hasOnlyPrimaryContent else {
@@ -580,7 +599,28 @@ public struct MessageBubbleView: View {
         if case let .audio(audio) = row.content {
             return audioBubbleWidth(audio)
         }
-        return customLayout?.contentSize?.width ?? (isNormalRevokeMessage ? normalRevokeBubbleWidth : nil)
+        if let customWidth = customLayout?.contentSize?.width {
+            return customWidth
+        }
+        switch row.content {
+        case let .image(media), let .video(media):
+            // Media cells size their foreground thumbnail independently from
+            // the generic message max width. Use that same measured width for
+            // the primary surface.
+            return ChatMediaThumbnailSizer.size(
+                for: media,
+                token: token,
+                resolvedSize: resolvedMediaSize
+            ).width
+        case .multiForward:
+            return multiForwardCardWidth
+        case .file:
+            return token.fileBubbleWidth
+        case .location:
+            return NEChatUIKitSwiftUIConstants.locationCardSize.width
+        default:
+            return isNormalRevokeMessage ? normalRevokeBubbleWidth : nil
+        }
     }
 
     private var normalRevokeBubbleWidth: CGFloat {
@@ -745,7 +785,19 @@ public struct MessageBubbleView: View {
             type: call.type,
             direction: row.direction,
             token: token
-        ))
+        )
+        .padding(.leading, callBodyLeadingPadding)
+        .padding(.trailing, callBodyTrailingPadding)
+        .padding(.vertical, token.bubbleVerticalPadding)
+        .frame(minHeight: token.minBubbleHeight))
+    }
+
+    private var callBodyLeadingPadding: CGFloat {
+        token.bubbleHorizontalPadding + (row.direction == .incoming ? token.funMargin : 0)
+    }
+
+    private var callBodyTrailingPadding: CGFloat {
+        token.bubbleHorizontalPadding + (row.direction == .outgoing ? token.funMargin : 0)
     }
 
     @inline(never)
@@ -765,8 +817,8 @@ public struct MessageBubbleView: View {
     @inline(never)
     private func revokeMessageContent(_ text: String) -> AnyView {
         AnyView(Text(text)
-            .font(.system(size: isFunRevokeMessage ? 14 : 16))
-            .foregroundColor(token.secondaryTextColor)
+            .font(messageFont)
+            .foregroundColor(row.direction == .outgoing ? token.outgoingTextColor : token.incomingTextColor)
             .lineLimit(1)
             .truncationMode(.tail))
     }
@@ -782,12 +834,24 @@ public struct MessageBubbleView: View {
         return (row.senderName ?? "") + " " + withdrew
     }
 
+    private var normalRevokeText: String {
+        if case let .revoke(text) = row.content, !text.isEmpty {
+            return text
+        }
+        return NEChatUIKitSwiftUIBundle.localized("message_recalled", value: "Message recalled")
+    }
+
     @inline(never)
     private func tipMessageContent(_ text: String) -> AnyView {
-        AnyView(Text(text)
+        AnyView(systemMessageText(text)
+            .frame(maxWidth: .infinity, alignment: .center))
+    }
+
+    private func systemMessageText(_ text: String) -> some View {
+        Text(text)
             .font(.system(size: 14))
             .foregroundColor(token.secondaryTextColor)
-            .frame(maxWidth: .infinity, alignment: .center))
+            .multilineTextAlignment(.center)
     }
 
     @inline(never)
@@ -844,7 +908,7 @@ public struct MessageBubbleView: View {
         return AnyView(SelectableMessageContentView(
             text: text,
             rendered: rendered,
-            messageId: callbackRow.id,
+            messageId: callbackRow.uiID,
             fontSize: callbackRow.direction == .outgoing
                 ? token.outgoingMessageFontSize
                 : token.incomingMessageFontSize,
@@ -920,7 +984,7 @@ public struct MessageBubbleView: View {
             selectionTextColor: callbackRow.direction == .outgoing
                 ? token.outgoingTextColor
                 : token.incomingTextColor,
-            selectionMessageId: callbackRow.id,
+            selectionMessageId: callbackRow.uiID,
             isSelectionActive: isTextSelectionActive,
             onSelectionChange: { selectedText, isFullSelection in
                 selectionChange(callbackRow, selectedText, isFullSelection)
@@ -935,7 +999,8 @@ public struct MessageBubbleView: View {
             MediaThumbnailView(
                 media: media,
                 label: NEChatUIKitSwiftUIBundle.localized("chat_message_image", value: "[Image]"),
-                token: token
+                token: token,
+                onResolvedSize: { resolvedMediaSize = $0 }
             )
             downloadProgressOverlay
         })
@@ -943,7 +1008,11 @@ public struct MessageBubbleView: View {
 
     private func videoMessageContent(_ media: MessageMediaState) -> AnyView {
         AnyView(ZStack {
-            VideoThumbnailView(media: media, token: token)
+            VideoThumbnailView(
+                media: media,
+                token: token,
+                onResolvedSize: { resolvedMediaSize = $0 }
+            )
             videoStateOverlay(media: media)
         })
     }
@@ -1029,7 +1098,7 @@ public struct MessageBubbleView: View {
             selectionTextColor: callbackRow.direction == .outgoing
                 ? token.outgoingTextColor
                 : token.incomingTextColor,
-            messageId: callbackRow.id,
+            messageId: callbackRow.uiID,
             isSelectionActive: isTextSelectionActive,
             onOpenURL: { [openURL, callbackRow] url, displayText in
                 openURL(url, displayText, .inlineReply, callbackRow)
@@ -1195,8 +1264,6 @@ public struct MessageBubbleView: View {
     private var bubbleBackground: some View {
         if row.direction == .system {
             Color.clear
-        } else if isFunRevokeMessage {
-            Color.clear
         } else if usesBubbleImageBackground {
             ChatResizableBubbleImage(
                 imageName: bubbleBackgroundImageName,
@@ -1227,6 +1294,18 @@ public struct MessageBubbleView: View {
     }
 
     private var bubbleBackgroundImageName: String {
+        if case .multiForward = row.content {
+            switch (token.styleMode, row.direction) {
+            case (.fun, .outgoing):
+                return "multiForward_message_send_fun"
+            case (.fun, _):
+                return "multiForward_message_receive_fun"
+            case (_, .outgoing):
+                return "multiForward_message_send"
+            default:
+                return "multiForward_message_receive"
+            }
+        }
         switch (token.styleMode, row.direction) {
         case (.fun, .outgoing):
             return "chat_message_send_fun"
@@ -1472,15 +1551,19 @@ private struct ReplyPreviewView: View {
 private struct ChatResizableBubbleImage: View {
     var imageName: String
     var capInsets: EdgeInsets
+    var tintColor: Color? = nil
 
     var body: some View {
-        ChatResizableUIImageView(imageName: imageName, capInsets: capInsets)
+        ChatResizableUIImageView(imageName: imageName,
+                                 capInsets: capInsets,
+                                 tintColor: tintColor)
     }
 }
 
 struct ChatResizableUIImageView: View {
     var imageName: String
     var capInsets: EdgeInsets
+    var tintColor: Color? = nil
 
     var body: some View {
         GeometryReader { proxy in
@@ -1540,8 +1623,15 @@ struct ChatResizableUIImageView: View {
     @ViewBuilder
     private func imageSegment(_ image: UIImage?) -> some View {
         if let image {
-            Image(uiImage: image)
-                .resizable(resizingMode: .stretch)
+            if let tintColor {
+                Image(uiImage: image)
+                    .renderingMode(.template)
+                    .resizable(resizingMode: .stretch)
+                    .foregroundColor(tintColor)
+            } else {
+                Image(uiImage: image)
+                    .resizable(resizingMode: .stretch)
+            }
         } else {
             Color.clear
         }
@@ -2263,6 +2353,7 @@ private struct MediaThumbnailView: View {
     var media: MessageMediaState
     var label: String
     var token: ChatThemeToken
+    var onResolvedSize: (CGSize) -> Void = { _ in }
 
     @State private var resolvedImageSize: CGSize?
 
@@ -2296,12 +2387,13 @@ private struct MediaThumbnailView: View {
             placeholder
         } onImageLoaded: { image in
             resolvedImageSize = image.size
+            onResolvedSize(image.size)
         }
     }
 
     private var placeholder: some View {
         Image(NEChatCommonPresentation.mediaPlaceholderImageName(token: token),
-              bundle: NECommonUIKitSwiftUIBundle.bundle)
+              bundle: NEBaseUIKitSwiftUIBundle.bundle)
             .renderingMode(.original)
             .resizable()
             .scaledToFit()
@@ -2317,6 +2409,7 @@ private struct MediaThumbnailView: View {
 private struct VideoThumbnailView: View {
     var media: MessageMediaState
     var token: ChatThemeToken
+    var onResolvedSize: (CGSize) -> Void = { _ in }
 
     @State private var resolvedImageSize: CGSize?
 
@@ -2353,6 +2446,7 @@ private struct VideoThumbnailView: View {
             placeholder
         } onImageLoaded: { image in
             resolvedImageSize = image.size
+            onResolvedSize(image.size)
         }
     }
 
@@ -2362,7 +2456,7 @@ private struct VideoThumbnailView: View {
 
     private var placeholder: some View {
         Image(NEChatCommonPresentation.mediaPlaceholderImageName(token: token),
-              bundle: NECommonUIKitSwiftUIBundle.bundle)
+              bundle: NEBaseUIKitSwiftUIBundle.bundle)
             .renderingMode(.original)
             .resizable()
             .scaledToFit()
@@ -2404,7 +2498,7 @@ private struct VideoMessageStateView: View {
         ZStack {
             switch phase {
             case .play:
-                Image("video_play", bundle: NECommonUIKitSwiftUIBundle.bundle)
+                Image("video_play", bundle: NEBaseUIKitSwiftUIBundle.bundle)
                     .resizable()
                     .scaledToFit()
                     .frame(width: 60, height: 60)
@@ -2725,14 +2819,8 @@ struct ChatCachedAsyncImage<Content: View, Placeholder: View>: View {
     private static func loadImage(from url: URL) async -> UIImage? {
         if url.isFileURL {
             return await Task.detached(priority: .utility) {
-                if isGIF(url),
-                   let data = try? Data(contentsOf: url),
-                   let image = decodedImage(from: data) {
-                    return image
-                }
-                if let image = UIImage(contentsOfFile: url.path) {
-                    return image
-                }
+                // Downloaded attachments may have no extension. Decode their
+                // contents before creating a static image so GIF frames survive.
                 if !videoFileExtensions.contains(url.pathExtension.lowercased()),
                    let data = try? Data(contentsOf: url),
                    let image = decodedImage(from: data) {
@@ -2763,7 +2851,7 @@ struct ChatCachedAsyncImage<Content: View, Placeholder: View>: View {
         "\(cacheKey)|\(image.size.width)x\(image.size.height)"
     }
 
-    private static func localVideoThumbnail(from url: URL) -> UIImage? {
+    nonisolated private static func localVideoThumbnail(from url: URL) -> UIImage? {
         guard videoFileExtensions.contains(url.pathExtension.lowercased()) else {
             return nil
         }
@@ -2779,22 +2867,18 @@ struct ChatCachedAsyncImage<Content: View, Placeholder: View>: View {
         return UIImage(cgImage: image)
     }
 
-    private static var videoFileExtensions: Set<String> {
+    nonisolated private static var videoFileExtensions: Set<String> {
       [
           "mp4", "avi", "wmv", "mpeg", "m4v", "mov",
           "asf", "flv", "f4v", "rmvb", "rm", "3gp"
       ]
     }
 
-    private static func isGIF(_ url: URL) -> Bool {
-        url.pathExtension.lowercased() == "gif"
-    }
-
-    private static func decodedImage(from data: Data) -> UIImage? {
+    nonisolated private static func decodedImage(from data: Data) -> UIImage? {
         animatedImage(from: data) ?? UIImage(data: data)
     }
 
-    private static func animatedImage(from data: Data) -> UIImage? {
+    nonisolated private static func animatedImage(from data: Data) -> UIImage? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
             return nil
         }
@@ -2821,7 +2905,7 @@ struct ChatCachedAsyncImage<Content: View, Placeholder: View>: View {
         return UIImage.animatedImage(with: frames, duration: duration > 0 ? duration : Double(frames.count) * 0.1)
     }
 
-    private static func frameDuration(at index: Int, source: CGImageSource) -> TimeInterval {
+    nonisolated private static func frameDuration(at index: Int, source: CGImageSource) -> TimeInterval {
         guard let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any],
               let gifProperties = properties[kCGImagePropertyGIFDictionary] as? [CFString: Any] else {
             return 0.1

@@ -137,7 +137,7 @@ public final class ContactListViewModel: ObservableObject {
         object: nil,
         queue: .main
       ) { [weak self] _ in
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
           self?.clearValidationUnreadCount()
         }
       }
@@ -325,6 +325,8 @@ public final class ContactListViewModel: ObservableObject {
       case .offline:
         updated[accountId] = false
       case .unknown:
+        pending.append(accountId)
+      @unknown default:
         pending.append(accountId)
       }
     }

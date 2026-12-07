@@ -2,7 +2,7 @@ require_relative "../PodConfigs/config_podspec.rb"
 
 Pod::Spec.new do |spec|
   spec.name         = 'NEAISearchKitSwiftUI'
-  spec.version      = YXConfig.imuikit_version
+  spec.version      = YXConfig.swiftui_uikit_version
   spec.summary      = 'Netease XKit IM UIKit - SwiftUI AI Search Module'
   spec.homepage         = YXConfig.homepage
   spec.license          = YXConfig.license

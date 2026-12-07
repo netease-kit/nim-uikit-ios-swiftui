@@ -14,6 +14,7 @@ public final class NEConversationUIKitSwiftUIClient {
 
   private init() {}
 
+  /// 初始化 Conversation 组件；宿主必须调用，内部会完成初始化埋点上报。
   public func setup(config: ConversationSwiftUIConfig = ConversationSwiftUIConfig(),
                     registerLegacyRoutes: Bool = true) {
     self.config = config
@@ -35,8 +36,9 @@ public final class NEConversationUIKitSwiftUIClient {
       return
     }
     ChatKitClient.shared.buryDataPoints(
-      NEConversationUIKitSwiftUIConstants.telemetryComponentName,
-      language: NEConversationUIKitSwiftUIConstants.telemetryLanguage
+      "ConversationUIKitSwiftUI",
+      version: ChatKitClient.componentVersion(for: Bundle(for: NEConversationUIKitSwiftUIClient.self),
+                                             fallback: imkitVersion)
     )
     didReportInitialization = true
   }

@@ -74,6 +74,9 @@ public struct ContactSwiftUIConfig {
   public var routeHandler: ((ContactRouteRequest) -> Void)?
   public var selectionResultHandler: ((ContactSelectionResult) -> Void)?
   public var currentUserInfoViewProvider: ((ContactThemeToken) -> AnyView)?
+  /// 通讯录搜索页：Swift 版本打开的是会话搜索（好友/讨论组/群），
+  /// 由宿主注入以复用会话模块，避免联系人模块反向依赖。
+  public var searchPageProvider: ((ContactThemeToken, @escaping (ContactRouteRequest.Kind) -> Void) -> AnyView)?
 
   public init(styleMode: ContactStyleMode = .normal,
               title: String? = nil,
@@ -87,7 +90,8 @@ public struct ContactSwiftUIConfig {
               themeTokenProvider: ((ContactStyleMode) -> ContactThemeToken)? = nil,
               routeHandler: ((ContactRouteRequest) -> Void)? = nil,
               selectionResultHandler: ((ContactSelectionResult) -> Void)? = nil,
-              currentUserInfoViewProvider: ((ContactThemeToken) -> AnyView)? = nil) {
+              currentUserInfoViewProvider: ((ContactThemeToken) -> AnyView)? = nil,
+              searchPageProvider: ((ContactThemeToken, @escaping (ContactRouteRequest.Kind) -> Void) -> AnyView)? = nil) {
     self.styleMode = styleMode
     self.title = title
     self.showTitleBar = showTitleBar
@@ -101,6 +105,7 @@ public struct ContactSwiftUIConfig {
     self.routeHandler = routeHandler
     self.selectionResultHandler = selectionResultHandler
     self.currentUserInfoViewProvider = currentUserInfoViewProvider
+    self.searchPageProvider = searchPageProvider
   }
 
   public var themeToken: ContactThemeToken {

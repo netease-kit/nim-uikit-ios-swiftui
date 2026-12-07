@@ -14,9 +14,7 @@ struct IMUIKitSwiftUIExampleApp: App {
             RootContainerView()
                 .environmentObject(environment)
                 .onAppear {
-                    DispatchQueue.main.async {
-                        environment.setup()
-                    }
+                    environment.setup()
                 }
         }
     }

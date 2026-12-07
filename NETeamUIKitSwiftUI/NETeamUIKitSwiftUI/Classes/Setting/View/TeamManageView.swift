@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 import NEChatKit
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import SwiftUI
 
 public struct TeamManageView: View {
@@ -52,18 +52,11 @@ public struct TeamManageView: View {
       viewModel.refreshIfNeeded()
     }
     .navigationDestination(isPresented: pushedRouteIsPresentedBinding) {
-      pushedRouteDestination
+      pushedRouteDestination.neAdaptiveChildNavigationPage()
     }
     .onChange(of: viewModel.state.route?.id) { _ in
       syncRoutePresentation()
     }
-    .neCommonConfirmationDialog(
-      permissionDialogState,
-      onAction: handlePermissionDialogAction,
-      onDismiss: {
-        viewModel.dismissPermissionOptions()
-      }
-    )
     .neCommonToastOverlay(
       NETeamCommonPresentation.toast(viewModel.state.toast),
       placement: .top,
@@ -97,7 +90,16 @@ public struct TeamManageView: View {
     VStack(spacing: 0) {
       ForEach(section.rows) { row in
         TeamManageRowView(row: row, token: token, style: style) { selected in
-          viewModel.select(selected)
+          if case .permission = selected.kind {
+            viewModel.select(selected)
+            // 禁用行在 select 里只会 toast，不会设置 pendingPermissionKind；
+            // 此时弹 action sheet 会是一个点不动的死面板。
+            if viewModel.state.pendingPermissionKind != nil {
+              presentPermissionOptions()
+            }
+          } else {
+            viewModel.select(selected)
+          }
           syncRoutePresentation()
         } onToggle: { kind, isOn in
           viewModel.setToggle(kind, isOn: isOn)
@@ -171,30 +173,22 @@ public struct TeamManageView: View {
     style == .fun ? 0 : 8
   }
 
-  private var permissionDialogState: NECommonDialogState? {
-    guard viewModel.state.pendingPermissionKind != nil else {
-      return nil
-    }
-
-    return NECommonDialogState(
-      id: "teamPermissionOptions",
-      title: NETeamUIKitSwiftUIBundle.localized(NETeamLocalizableKey.remind, value: "Tip"),
-      showsTitle: false,
-      actions: [
-        NECommonDialogAction(
-          id: "all",
-          title: viewModel.title(for: .all)
-        ),
-        NECommonDialogAction(
-          id: "ownerAndManager",
-          title: viewModel.title(for: .ownerAndManager)
-        ),
-        NECommonDialogAction(
-          id: "cancel",
-          title: NETeamUIKitSwiftUIBundle.localized("cancel", value: "Cancel"),
-          role: .cancel
-        ),
-      ]
+  /// 与 Swift `didUpdateTeamInfoClick` 一致：系统 action sheet 在窗口底部弹出，
+  /// 不再用 SwiftUI `confirmationDialog`（折叠屏展开时会变成位置错误的 popover）。
+  private func presentPermissionOptions() {
+    let actions = [
+      NECommonDialogAction(id: "all", title: viewModel.title(for: .all)),
+      NECommonDialogAction(id: "ownerAndManager", title: viewModel.title(for: .ownerAndManager)),
+      NECommonDialogAction(
+        id: "cancel",
+        title: NETeamUIKitSwiftUIBundle.localized("cancel", value: "Cancel"),
+        role: .cancel
+      ),
+    ]
+    NECommonSystemActionSheet.present(
+      actions: actions,
+      onSelect: { handlePermissionDialogAction($0) },
+      onCancel: { viewModel.dismissPermissionOptions() }
     )
   }
 

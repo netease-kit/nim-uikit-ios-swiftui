@@ -3,12 +3,14 @@
 // found in the LICENSE file.
 
 import NEChatKit
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
+import NIMSDK
 import SwiftUI
 
 @MainActor
 public struct AIRobotEntryView: View {
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.neCommonLocalBackAction) private var localBackAction
   @Environment(\.neChatChildRouteBackAction) private var chatRouteBackAction
   @StateObject private var viewModel: AIRobotEntryViewModel
   private let token: ChatThemeToken
@@ -28,13 +30,20 @@ public struct AIRobotEntryView: View {
         title: NEChatUIKitSwiftUIBundle.localized("my_ai_robot", value: "My Robot"),
         token: token,
         backAction: {
-          if let chatRouteBackAction {
+          if let localBackAction {
+            localBackAction()
+          } else if let chatRouteBackAction {
             chatRouteBackAction()
           } else {
             dismiss()
           }
         },
-        trailingWidth: 60
+        trailingWidth: 34,
+        backgroundColor: .white,
+        showsSeparator: false,
+        adaptiveActions: [.init(label: NEChatCommonPresentation.imageNavigationAction(
+          id: "aiRobot.create", title: NEChatUIKitSwiftUIBundle.localized("create_ai_robot", value: "Create Robot"),
+          imageName: "add_black", imageSize: CGSize(width: 18, height: 18)), perform: createRobot)]
       ) {
         createButton
       }
@@ -67,20 +76,14 @@ public struct AIRobotEntryView: View {
     .refreshable {
       viewModel.load()
     }
-    .onAppear {
+    .neAdaptivePageLifecycle(onAppear: {
       viewModel.load()
-    }
+    }, onDisappear: {})
     .environment(\.neChatChildRouteBackAction, nil)
   }
 
   private var createButton: some View {
-    Button {
-      guard viewModel.canCreateRobot else {
-        viewModel.showCreateLimitToast()
-        return
-      }
-      onRoute(viewModel.createRoute())
-    } label: {
+    Button(action: createRobot) {
       NEChatCommonPresentation.iconView(
         imageName: "add_black",
         token: token,
@@ -88,11 +91,19 @@ public struct AIRobotEntryView: View {
         size: CGSize(width: 18, height: 18),
         accessibilityLabel: NEChatUIKitSwiftUIBundle.localized("create_ai_robot", value: "Create Robot")
       )
-      .frame(width: 44, height: 44, alignment: .trailing)
+      .frame(width: 34, height: 32, alignment: .center)
     }
     .buttonStyle(.plain)
     .contentShape(Rectangle())
-    .accessibilityIdentifier("id.threePoint")
+    .accessibilityIdentifier("id.createRobot")
+  }
+
+  private func createRobot() {
+    guard viewModel.canCreateRobot else {
+      viewModel.showCreateLimitToast()
+      return
+    }
+    onRoute(viewModel.createRoute())
   }
 
   @ViewBuilder
@@ -101,13 +112,7 @@ public struct AIRobotEntryView: View {
     case .idle, .loading, .refreshing, .loadingMore:
       Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
     case .empty:
-      AIRobotEmptyView(token: token) {
-        guard viewModel.canCreateRobot else {
-          viewModel.showCreateLimitToast()
-          return
-        }
-        onRoute(viewModel.createRoute())
-      }
+      AIRobotEmptyView(token: token)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .padding(.top, 50)
         .background(pageBackground)
@@ -126,10 +131,13 @@ public struct AIRobotEntryView: View {
             }
           }
         }
+        .padding(.top, 12)
         .padding(.bottom, 12)
       }
       .background(pageBackground)
       .scrollDismissesKeyboard(.immediately)
+    @unknown default:
+      Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
     }
   }
 
@@ -205,29 +213,20 @@ private struct AIRobotAvatarView: View {
 
 private struct AIRobotEmptyView: View {
   var token: ChatThemeToken
-  var onCreate: () -> Void
 
   var body: some View {
-    VStack(spacing: 12) {
-      Image(systemName: "person.2")
-        .font(.system(size: 42, weight: .regular))
-        .foregroundColor(token.secondaryTextColor.opacity(0.35))
-        .frame(width: 96, height: 72)
+    VStack(spacing: 8) {
+      Image(token.styleMode == .fun ? "fun_user_empty" : "user_empty",
+            bundle: NEBaseUIKitSwiftUIBundle.bundle)
+        .renderingMode(.original)
+        .resizable()
+        .scaledToFit()
+        .frame(width: 122, height: 91)
 
       Text(NEChatUIKitSwiftUIBundle.localized("no_ai_robot", value: "No Robot, click create"))
         .font(.system(size: 14))
         .foregroundColor(token.secondaryTextColor)
         .multilineTextAlignment(.center)
-
-      NEChatCommonPresentation.actionButton(
-        title: NEChatUIKitSwiftUIBundle.localized("create_ai_robot", value: "Create Robot"),
-        token: token,
-        imageName: "add_black",
-        renderingMode: .original,
-        minHeight: 42,
-        action: onCreate
-      )
-      .frame(maxWidth: 180)
     }
     .frame(maxWidth: .infinity)
   }
@@ -272,6 +271,9 @@ private struct AIRobotListMetrics {
 
 public struct AIRobotRouteView: View {
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.neAdaptiveNavigationContext) private var navigationContext
+  @Environment(\.neAdaptivePageSourceActions) private var sourceActions
+  @Environment(\.neChatOwnedPresentationActions) private var ownedActions
   @StateObject private var viewModel: AIRobotRouteViewModel
   private var token: ChatThemeToken
   private var onRoute: (NEChatSwiftUIRoute) -> Void
@@ -282,6 +284,8 @@ public struct AIRobotRouteView: View {
   @State private var isRefreshTokenConfirmPresented = false
   @State private var pendingBindRoute: NEChatSwiftUIRoute?
   @State private var isBindConfirmPresented = false
+  @State private var sourceHostID = UUID()
+  @State private var sourceLifecycleID = UUID()
 
   @MainActor
   public init(state: AIRobotRouteState,
@@ -362,6 +366,27 @@ public struct AIRobotRouteView: View {
         pendingBindRoute = nil
       }
     )
+    .overlay {
+      if isBindConfirmPresented {
+        AIRobotBindConfirmationOverlay(
+          token: token,
+          onCancel: {
+            pendingBindRoute = nil
+            isBindConfirmPresented = false
+          },
+          onConfirm: {
+            confirmPendingBind()
+          }
+        )
+      }
+    }
+    .neAdaptivePageLifecycle(onAppear: {
+      sourceHostID = UUID()
+      sourceActions?.appear(sourceHostID)
+    }, onDisappear: { sourceActions?.hide(sourceHostID) })
+    .neAdaptivePageLifecycleScope(sourceActions == nil ? nil : navigationContext.map {
+      .init(occurrenceID: sourceLifecycleID, isPresented: $0.isPresented)
+    })
   }
 
   private var routeTrailingAction: NECommonNavigationAction? {
@@ -407,6 +432,11 @@ public struct AIRobotRouteView: View {
   }
 
   private func handleBackAction() {
+    if ownedActions != nil && isBindConfirmPresented {
+      pendingBindRoute = nil
+      isBindConfirmPresented = false
+      return
+    }
     if viewModel.state.route.kind == .nicknameEdit {
       viewModel.cancelNicknameEdit()
       return
@@ -421,9 +451,6 @@ public struct AIRobotRouteView: View {
   private var confirmationDialogState: NECommonDialogState? {
     if let refreshTokenDialogState {
       return refreshTokenDialogState
-    }
-    if let bindDialogState {
-      return bindDialogState
     }
     return deleteDialogState
   }
@@ -476,30 +503,6 @@ public struct AIRobotRouteView: View {
     )
   }
 
-  private var bindDialogState: NECommonDialogState? {
-    guard isBindConfirmPresented else {
-      return nil
-    }
-    return NECommonDialogState(
-      id: "aiRobotBindConfirm",
-      title: NEChatUIKitSwiftUIBundle.localized("ai_robot_bind_confirm_title", value: "Confirm Bind Account?"),
-      message: NEChatUIKitSwiftUIBundle.localized("ai_robot_bind_confirm_desc", value: "After binding, the robot will be associated with this account. Robots already configured for this account will be disconnected and need to be reconfigured"),
-      presentationStyle: .alert,
-      actions: [
-        NECommonDialogAction(
-          id: "cancel",
-          title: NEChatUIKitSwiftUIBundle.localized("cancel", value: "Cancel"),
-          role: .cancel
-        ),
-        NECommonDialogAction(
-          id: "bind",
-          title: NEChatUIKitSwiftUIBundle.localized("sure", value: "OK"),
-          role: .normal
-        ),
-      ]
-    )
-  }
-
   private func handleConfirmationDialogAction(_ action: NECommonDialogAction) {
     switch action.id {
     case "refreshToken":
@@ -511,20 +514,24 @@ public struct AIRobotRouteView: View {
       }
       isDeleteConfirmPresented = false
     case "bind":
-      if case let .aiRobot(bindState)? = pendingBindRoute,
-         let bot = bindState.bot {
-        viewModel.bindRobot(bot: bot) { boundBot in
-          route(.aiRobot(.init(kind: .detail, bot: boundBot, sourceURL: ContactAIRobotDetailRouter)))
-        }
-      }
-      pendingBindRoute = nil
-      isBindConfirmPresented = false
+      confirmPendingBind()
     default:
       isRefreshTokenConfirmPresented = false
       isDeleteConfirmPresented = false
       isBindConfirmPresented = false
       pendingBindRoute = nil
     }
+  }
+
+  private func confirmPendingBind() {
+    if case let .aiRobot(bindState)? = pendingBindRoute,
+       let bot = bindState.bot {
+      performBind(bot: bot) { boundBot in
+        onRoute(.aiRobot(.init(kind: .detail, bot: boundBot, sourceURL: ContactAIRobotDetailRouter)))
+      }
+    }
+    pendingBindRoute = nil
+    isBindConfirmPresented = false
   }
 
   private var chatCard: some View {
@@ -666,8 +673,7 @@ public struct AIRobotRouteView: View {
       VStack(spacing: 0) {
         Button {
           if let chatRoute = viewModel.chatRoute() {
-            onDismiss?()
-            onRoute(chatRoute)
+            route(chatRoute)
           }
         } label: {
           Text(NEChatUIKitSwiftUIBundle.localized("ai_robot_chat", value: "Chat"))
@@ -795,7 +801,7 @@ public struct AIRobotRouteView: View {
       token: token,
       size: metrics.avatarSize,
       cornerRadius: metrics.avatarCornerRadius,
-      hashID: viewModel.state.route.bot?.accid ?? viewModel.state.form?.accid ?? formAvatarDisplayName
+      hashID: viewModel.state.route.bot?.accid ?? ""
     )
   }
 
@@ -870,7 +876,7 @@ public struct AIRobotRouteView: View {
           imageName: "chat_read_all",
           isEnabled: viewModel.state.canBind
         ) {
-          viewModel.bindRobot { bot in
+          performBind(bot: nil) { bot in
             onRoute(.aiRobot(.init(kind: .detail, bot: bot, sourceURL: ContactAIRobotDetailRouter)))
           }
         }
@@ -1024,7 +1030,33 @@ public struct AIRobotRouteView: View {
     guard let route else {
       return
     }
-    onRoute(route)
+    if ownedActions != nil {
+      guard let source = sourceActions?.capture(sourceHostID) else { return }
+      defer { source.finish() }
+      guard source.isCurrent() else { return }
+      if case .aiRobot = route {
+        onRoute(route)
+      } else {
+        _ = ownedActions?.open(source, route)
+      }
+    } else {
+      onRoute(route)
+    }
+  }
+
+  private func performBind(bot: V2NIMUserAIBot?, onBound: @escaping (V2NIMUserAIBot) -> Void) {
+    guard ownedActions != nil else {
+      viewModel.bindRobot(bot: bot, onBound: onBound)
+      return
+    }
+    var source: NEAdaptivePresentationSource?
+    viewModel.bindRobot(bot: bot, onBound: { boundBot in
+      guard source?.isCurrent() == true else { return }
+      onBound(boundBot)
+    }, beginPresentation: {
+      source = sourceActions?.capture(sourceHostID)
+      return source?.isCurrent() == true
+    }, mayHandleResult: { source?.isCurrent() == true }, didFinish: { source?.finish() })
   }
 
   private func handleBindSelection(_ action: AIRobotBindSelectionAction) {
@@ -1033,7 +1065,7 @@ public struct AIRobotRouteView: View {
       guard viewModel.state.route.autoBindQrCode?.isEmpty == false else {
         return
       }
-      onRoute(.aiRobot(.init(
+      route(.aiRobot(.init(
         kind: .create,
         defaultName: AIRobotEntryViewModel().defaultCreateName,
         autoBindQrCode: viewModel.state.route.autoBindQrCode,
@@ -1127,7 +1159,11 @@ public struct AIRobotRouteView: View {
 
   private var routePageBackground: Color {
     switch viewModel.state.route.kind {
-    case .detail, .create, .config, .bind, .nicknameEdit:
+    case .create, .config:
+      return NEUIKitSwiftUIStyle.ColorToken.funBackground
+    case .nicknameEdit:
+      return NEUIKitSwiftUIStyle.ColorToken.lightBackground
+    case .detail, .bind:
       return detailPageBackground
     default:
       return token.pageBackground
@@ -1136,7 +1172,13 @@ public struct AIRobotRouteView: View {
 
   private var routeNavigationBackground: Color {
     switch viewModel.state.route.kind {
-    case .detail, .create, .config, .bind, .nicknameEdit:
+    case .bind:
+      return .white
+    case .create, .config:
+      return token.styleMode == .fun ? .white : NEUIKitSwiftUIStyle.ColorToken.funBackground
+    case .nicknameEdit:
+      return NEUIKitSwiftUIStyle.ColorToken.lightBackground
+    case .detail:
       return token.styleMode == .fun ? .white : detailPageBackground
     default:
       return token.navigationBackground
@@ -1294,23 +1336,26 @@ private struct AIRobotNicknameEditField: View {
   @Binding var text: String
   var token: ChatThemeToken
   @FocusState private var isFocused: Bool
+  @State private var draftText = ""
   private let limit = 15
 
   var body: some View {
     HStack(spacing: 4) {
-      NEChatCommonPresentation.formTextField(
-        text: limitedTextBinding,
-        placeholder: "",
-        token: token,
-        submitLabel: .done,
-        horizontalPadding: 16,
-        verticalPadding: 0,
-        minHeight: 48,
-        characterLimit: 15
-      )
-      .focused($isFocused)
+      TextField("", text: $draftText)
+        .textInputAutocapitalization(.never)
+        .autocorrectionDisabled()
+        .submitLabel(.done)
+        .font(.system(size: 16))
+        .foregroundColor(NEUIKitSwiftUIStyle.ColorToken.darkText)
+        .tint(token.accentColor)
+        .focused($isFocused)
+        .onSubmit {
+          isFocused = false
+        }
+        .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+        .padding(.leading, 16)
 
-      Text("\(text.count)/\(limit)")
+      Text("\(NECommonTextLimit.utf16Count(of: draftText))/\(limit)")
         .font(.system(size: 13))
         .foregroundColor(Color(hex: 0x999999))
         .frame(width: 40, alignment: .trailing)
@@ -1323,31 +1368,106 @@ private struct AIRobotNicknameEditField: View {
         font: .system(size: 14, weight: .regular),
         foregroundColor: Color(hex: 0xCCCCCC)
       ) {
-        isFocused = false
-        text = ""
+        updateText("")
+        DispatchQueue.main.async {
+          isFocused = true
+        }
       }
       .padding(.trailing, 8)
     }
     .frame(height: 48)
     .background(Color.white)
     .onAppear {
+      updateText(text)
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
         isFocused = true
       }
     }
+    .onChange(of: draftText) { newValue in
+      updateText(newValue)
+    }
+    .onChange(of: text) { newValue in
+      let limitedValue = NECommonTextLimit.limitedUTF16(newValue, limit: limit)
+      if draftText != limitedValue {
+        draftText = limitedValue
+      }
+    }
   }
 
-  private var limitedTextBinding: Binding<String> {
-    Binding(
-      get: { text },
-      set: { newValue in
-        let limitedValue = NECommonTextLimit.limitedUTF16(newValue, limit: limit)
-        text = limitedValue
-        if limitedValue.isEmpty {
-          isFocused = false
+  private func updateText(_ newValue: String) {
+    let limitedValue = NECommonTextLimit.limitedUTF16(newValue, limit: limit)
+    if draftText != limitedValue {
+      draftText = limitedValue
+    }
+    if text != limitedValue {
+      text = limitedValue
+    }
+  }
+}
+
+private struct AIRobotBindConfirmationOverlay: View {
+  var token: ChatThemeToken
+  var onCancel: () -> Void
+  var onConfirm: () -> Void
+
+  var body: some View {
+    ZStack {
+      Color.black.opacity(0.4)
+        .ignoresSafeArea()
+
+      VStack(spacing: 0) {
+        Text(NEChatUIKitSwiftUIBundle.localized("ai_robot_bind_confirm_title", value: "Confirm Bind Account?"))
+          .font(.system(size: 17))
+          .foregroundColor(.black)
+          .multilineTextAlignment(.center)
+          .frame(maxWidth: .infinity)
+          .frame(height: 22)
+          .padding(.top, 19)
+
+        Text(NEChatUIKitSwiftUIBundle.localized("ai_robot_bind_confirm_desc", value: "After binding, the robot will be associated with this account. Robots already configured for this account will be disconnected and need to be reconfigured"))
+          .font(.system(size: 13))
+          .foregroundColor(NEUIKitSwiftUIStyle.ColorToken.darkText)
+          .multilineTextAlignment(.center)
+          .padding(.horizontal, 16)
+          .padding(.top, 8)
+
+        Spacer(minLength: 0)
+
+        Rectangle()
+          .fill(Color(red: 0, green: 0, blue: 80.0 / 255.0).opacity(0.05))
+          .frame(height: 0.5)
+
+        HStack(spacing: 0) {
+          Button(action: onCancel) {
+            Text(NEChatUIKitSwiftUIBundle.localized("cancel", value: "Cancel"))
+              .font(.system(size: 17))
+              .foregroundColor(Color(hex: 0x666666))
+              .frame(maxWidth: .infinity, maxHeight: .infinity)
+          }
+          .buttonStyle(.plain)
+
+          Rectangle()
+            .fill(Color(red: 0, green: 0, blue: 80.0 / 255.0).opacity(0.05))
+            .frame(width: 0.5)
+
+          Button(action: onConfirm) {
+            Text(NEChatUIKitSwiftUIBundle.localized("sure", value: "OK"))
+              .font(.system(size: 17))
+              .foregroundColor(token.accentColor)
+              .frame(maxWidth: .infinity, maxHeight: .infinity)
+          }
+          .buttonStyle(.plain)
         }
+        .frame(height: 44)
       }
-    )
+      .frame(width: 270, height: 160)
+      .background(Color.white)
+      .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+    .accessibilityElement(children: .contain)
+    .ignoresSafeArea()
+    .onAppear { NECommonModalLayer.shared.activate(dismiss: onCancel) }
+    .onDisappear { NECommonModalLayer.shared.deactivate() }
   }
 }
 
@@ -1375,14 +1495,6 @@ private struct AIRobotBindSelectionView: View {
     return VStack(spacing: 0) {
       createEntry
 
-      if viewModel.robotCount >= AIRobotEntryViewModel.maxRobotCount {
-        Text(NEChatUIKitSwiftUIBundle.localized("ai_robot_exceed_limit", value: "Robot limit reached. Please select an existing robot or delete one"))
-          .font(NEUIKitSwiftUIStyle.FontToken.settingSubtitle)
-          .foregroundColor(token.warningColor)
-          .multilineTextAlignment(.center)
-          .padding(.horizontal, 14)
-      }
-
       Rectangle()
         .fill(token.styleMode == .fun ? NEUIKitSwiftUIStyle.ColorToken.funBackground : NEUIKitSwiftUIStyle.ColorToken.lightBackground)
         .frame(height: metrics.dividerBlockHeight)
@@ -1402,35 +1514,27 @@ private struct AIRobotBindSelectionView: View {
           } label: {
             HStack(spacing: 12) {
               AIRobotAvatarView(row: row, token: token)
-              VStack(alignment: .leading, spacing: 4) {
-                Text(row.title)
-                  .font(.system(size: 16, weight: .medium))
-                  .foregroundColor(token.incomingTextColor)
-                  .lineLimit(1)
-                  .truncationMode(.tail)
-                if let subtitle = row.subtitle, !subtitle.isEmpty {
-                  Text(subtitle)
-                    .font(.system(size: 12))
-                    .foregroundColor(token.secondaryTextColor)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                }
-              }
+              Text(row.title)
+                .font(.system(size: token.styleMode == .fun ? 17 : 14))
+                .foregroundColor(NEUIKitSwiftUIStyle.ColorToken.darkText)
+                .lineLimit(1)
+                .truncationMode(.tail)
               Spacer()
               NEChatCommonPresentation.chevron(token: token)
+                .frame(width: 14, height: 14)
             }
-            .padding(.horizontal, 14)
+            .padding(.leading, 16)
+            .padding(.trailing, 22)
             .frame(height: metrics.bindRowHeight)
             .background(Color.white)
           }
           .buttonStyle(.plain)
 
           if row.id != viewModel.rows.last?.id {
-            NEChatCommonPresentation.separator(
-              token: token,
-              leadingInset: 70,
-              opacity: 0.6
-            )
+            Rectangle()
+              .fill(token.styleMode == .fun ? NEUIKitSwiftUIStyle.ColorToken.funLineBorder : NEUIKitSwiftUIStyle.ColorToken.greyLine)
+              .frame(height: 0.5)
+              .padding(.leading, 16)
           }
         }
       }
@@ -1476,9 +1580,14 @@ private struct AIRobotBindSelectionView: View {
         }
       }
       .padding(.leading, 16)
-      .padding(.trailing, 16)
+      .padding(.trailing, 22)
       .frame(height: metrics.createRowHeight)
       .background(Color.white)
+      .overlay(alignment: .bottom) {
+        Rectangle()
+          .fill(token.styleMode == .fun ? NEUIKitSwiftUIStyle.ColorToken.funLineBorder : NEUIKitSwiftUIStyle.ColorToken.greyLine)
+          .frame(height: 0.5)
+      }
     }
     .buttonStyle(.plain)
   }

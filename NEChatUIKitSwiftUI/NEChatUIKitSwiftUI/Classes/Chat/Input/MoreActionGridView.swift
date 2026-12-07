@@ -113,8 +113,6 @@ public struct MoreActionGridView: View {
       return "chat_location"
     case .rtc:
       return "chat_rtc"
-    case .translate:
-      return "chat_translation"
     }
   }
 }

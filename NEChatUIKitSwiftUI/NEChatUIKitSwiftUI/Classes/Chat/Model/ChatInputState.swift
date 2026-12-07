@@ -4,6 +4,14 @@
 
 import Foundation
 
+public struct ChatEmotionSelection: Equatable {
+  public let page: Int
+
+  public init(page: Int = 0) {
+    self.page = max(0, page)
+  }
+}
+
 public enum ChatInputMode: Equatable {
   case text
   case voice
@@ -17,7 +25,6 @@ public enum ChatMoreAction: String, CaseIterable, Identifiable, Equatable {
   case file
   case location
   case rtc
-  case translate
 
   public var id: String {
     rawValue
@@ -62,6 +69,8 @@ public struct ChatEmojiState: Equatable, Identifiable {
 }
 
 public struct ChatReplyState: Equatable, Identifiable {
+  public var presentationMessageID: String? = nil
+  var uiID: String { presentationMessageID ?? id }
   public var id: String
   public var serverId: String?
   public var preview: String
@@ -191,6 +200,9 @@ public struct ChatInputState: Equatable {
   public var mentions: [ChatMentionState]
   public var moreActions: [ChatMoreActionState]
   public var emojis: [ChatEmojiState]
+  public var emotionSelection: ChatEmotionSelection
+  /// Changes whenever the emoji panel is expanded so child view state cannot retain an old page.
+  public var panelResetRevision: Int
   public var collapseRevision: Int
   public var focusRevision: Int
 
@@ -211,6 +223,8 @@ public struct ChatInputState: Equatable {
               mentions: [ChatMentionState] = [],
               moreActions: [ChatMoreActionState] = ChatInputState.defaultMoreActions(),
               emojis: [ChatEmojiState] = ChatInputState.defaultEmojis(),
+              emotionSelection: ChatEmotionSelection = ChatEmotionSelection(),
+              panelResetRevision: Int = 0,
               collapseRevision: Int = 0,
               focusRevision: Int = 0) {
     self.text = text
@@ -230,8 +244,15 @@ public struct ChatInputState: Equatable {
     self.mentions = mentions
     self.moreActions = moreActions
     self.emojis = emojis
+    self.emotionSelection = emotionSelection
+    self.panelResetRevision = panelResetRevision
     self.collapseRevision = collapseRevision
     self.focusRevision = focusRevision
+  }
+
+  mutating func resetEmotionPanel() {
+    panelResetRevision &+= 1
+    emotionSelection = ChatEmotionSelection()
   }
 
   public static func defaultMoreActions() -> [ChatMoreActionState] {
@@ -265,12 +286,6 @@ public struct ChatInputState: Equatable {
         title: NEChatUIKitSwiftUIBundle.localized("chat_rtc", value: "Audio and Video Call"),
         systemImageName: "phone",
         imageName: "chat_rtc"
-      ),
-      ChatMoreActionState(
-        id: .translate,
-        title: NEChatUIKitSwiftUIBundle.localized("chat_more_translate", value: "Translate"),
-        systemImageName: "character.book.closed",
-        imageName: "chat_translation"
       ),
     ]
   }

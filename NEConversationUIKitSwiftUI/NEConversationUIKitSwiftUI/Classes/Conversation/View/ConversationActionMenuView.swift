@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 import NEChatKit
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import SwiftUI
 
 struct ConversationActionMenuView: View {
@@ -23,35 +23,57 @@ struct ConversationActionMenuView: View {
   }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 0) {
-      ForEach(actions) { action in
-        Button {
-          onSelect(action)
-        } label: {
-          HStack(spacing: 8) {
-            Image(ConversationImageResource.menuImageName(for: action, style: token.styleMode),
-                  bundle: NEConversationUIKitSwiftUIBundle.bundle)
-              .renderingMode(.original)
-              .resizable()
-              .scaledToFit()
-              .frame(width: 20, height: 20)
-
-            Text(title(for: action))
-              .font(.system(size: 14))
-              .foregroundColor(token.popoverTextColor)
-              .lineLimit(1)
-              .truncationMode(.tail)
-          }
-          .frame(maxWidth: .infinity, minHeight: token.popoverItemHeight, alignment: .leading)
-          .padding(.horizontal, 10)
-        }
-        .buttonStyle(.plain)
+    ZStack(alignment: .topTrailing) {
+      if token.styleMode == .fun {
+        // FunPopListView places an 11pt rotated square above the menu's
+        // top-right edge as its pointer.
+        Rectangle()
+          .fill(token.popoverBackground)
+          .frame(width: 11, height: 11)
+          .rotationEffect(.degrees(45))
+          .offset(x: -19, y: -5)
       }
+
+      VStack(alignment: .leading, spacing: 0) {
+        ForEach(actions) { action in
+          Button {
+            onSelect(action)
+          } label: {
+            HStack(spacing: 6) {
+              Image(ConversationImageResource.menuImageName(for: action, style: token.styleMode),
+                    bundle: NEConversationUIKitSwiftUIBundle.bundle)
+                .renderingMode(.original)
+                .resizable()
+                .scaledToFit()
+                .frame(width: iconSize, height: iconSize)
+
+              Text(title(for: action))
+                .font(.system(size: 14))
+                .foregroundColor(token.popoverTextColor)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            }
+            .frame(maxWidth: .infinity, minHeight: token.popoverItemHeight, alignment: .leading)
+            .padding(.leading, 15)
+            .padding(.trailing, 4)
+          }
+          .buttonStyle(.plain)
+        }
+      }
+      .frame(width: menuWidth)
+      .padding(.vertical, 8)
+      .background(token.popoverBackground,
+                  in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+      .shadow(color: NEUIKitSwiftUIStyle.ColorToken.operationBorder.opacity(0.25),
+              radius: 7,
+              x: 0,
+              y: 4)
     }
-    .frame(width: menuWidth)
-    .padding(.vertical, 6)
-    .background(token.popoverBackground, in: RoundedRectangle(cornerRadius: token.styleMode == .fun ? 8 : 4, style: .continuous))
-    .shadow(color: Color.black.opacity(token.styleMode == .fun ? 0.18 : 0.12), radius: 10, x: 0, y: 4)
+  }
+
+  private var iconSize: CGFloat {
+    // UIKit assets are 28px (@2x) for normal and 32px (@2x) for Fun.
+    token.styleMode == .fun ? 16 : 14
   }
 
   private func title(for action: ConversationAction) -> String {
@@ -59,7 +81,7 @@ struct ConversationActionMenuView: View {
     case .addFriend:
       return NEConversationUIKitSwiftUIBundle.localized("add_friend", value: "Add Contacts")
     case .joinTeam:
-      return NECommonUIKitSwiftUIBundle.localized("join_team", fallback: "Join Team")
+      return NEBaseUIKitSwiftUIBundle.localized("join_team", fallback: "Join Team")
     case .createDiscussion:
       return NEConversationUIKitSwiftUIBundle.localized("create_discussion_group", value: "Create Discussion")
     case .createSeniorTeam:

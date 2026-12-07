@@ -2,7 +2,7 @@
 // Use of this source code is governed by a MIT license that can be
 // found in the LICENSE file.
 
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import SwiftUI
 
 public struct ChatThemeToken {
@@ -46,6 +46,7 @@ public struct ChatThemeToken {
   public var bubbleVerticalPadding: CGFloat
   public var selectionBorderWidth: CGFloat
   public var panelMaxHeight: CGFloat
+  public var emotionPanelVerticalOffset: CGFloat
   public var mediaThumbnailWidth: CGFloat
   public var mediaThumbnailMinHeight: CGFloat
   public var mediaThumbnailMaxHeight: CGFloat
@@ -56,8 +57,6 @@ public struct ChatThemeToken {
   public var replyBackground: Color = .clear
   public var mutedInputBackground: Color = .clear
   public var searchResultBackground: Color = .clear
-  public var translationDividerColor: Color = .clear
-  public var translationTagColor: Color = .clear
   /// 置顶/Pin 消息高亮背景色 — UIKit: ne_yellowBackgroundColor = #FFFBEA
   public var signalBackgroundColor: Color = Color(red: 1.0, green: 0.984, blue: 0.918)
   /// 置顶/Pin 指示符颜色 — UIKit: ne_greenText = #3EAF96
@@ -121,6 +120,7 @@ public struct ChatThemeToken {
     self.bubbleVerticalPadding = 8
     self.selectionBorderWidth = 2
     self.panelMaxHeight = 204
+    self.emotionPanelVerticalOffset = 0
     self.mediaThumbnailWidth = 150
     self.mediaThumbnailMinHeight = 40
     self.mediaThumbnailMaxHeight = 200

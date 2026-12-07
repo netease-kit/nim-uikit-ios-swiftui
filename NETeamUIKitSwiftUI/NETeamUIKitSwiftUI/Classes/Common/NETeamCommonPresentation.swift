@@ -2,7 +2,7 @@
 // Use of this source code is governed by a MIT license that can be
 // found in the LICENSE file.
 
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import SwiftUI
 
 enum NETeamCommonPresentation {
@@ -97,6 +97,7 @@ enum NETeamCommonPresentation {
                                             backAction: (() -> Void)?,
                                             trailingWidth: CGFloat,
                                             showsSeparator: Bool = false,
+                                            adaptiveActions: [NEAdaptiveNavigationAction] = [],
                                             @ViewBuilder trailingContent: @escaping () -> Trailing) -> some View {
     NECommonNavigationBarView(
       title: title,
@@ -107,6 +108,7 @@ enum NETeamCommonPresentation {
       showsSeparator: showsSeparator,
       trailingContent: trailingContent
     )
+    .neAdaptiveCustomNavigationActions(adaptiveActions)
     .neCommonTheme(commonTheme(for: token))
   }
 

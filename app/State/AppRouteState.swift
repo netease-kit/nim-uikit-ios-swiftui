@@ -22,6 +22,8 @@ final class AppRouteState: ObservableObject {
     @Published private(set) var contactHasUnread: Bool = false
 
     private var listenerTokens = [NEChatKitListenerToken]()
+    private var sessionUnreadFilter: V2NIMConversationFilter?
+    private var localSessionUnreadFilter: V2NIMLocalConversationFilter?
 
     func onAppear() {
         installListenersIfNeeded()
@@ -43,6 +45,10 @@ final class AppRouteState: ObservableObject {
                         conversationDeleted: { [weak self] _ in Task { @MainActor in self?.refreshConversationBadge() } },
                         conversationChanged: { [weak self] _ in Task { @MainActor in self?.refreshConversationBadge() } },
                         totalUnreadCountChanged: { [weak self] count in
+                            Task { @MainActor in self?.refreshConversationBadge() }
+                        },
+                        unreadCountChangedByFilter: { [weak self] filter, count in
+                            guard filter.ignoreMuted else { return }
                             Task { @MainActor in self?.conversationHasUnread = count > 0 }
                         }
                     )
@@ -56,6 +62,10 @@ final class AppRouteState: ObservableObject {
                         conversationDeleted: { [weak self] _ in Task { @MainActor in self?.refreshConversationBadge() } },
                         conversationChanged: { [weak self] _ in Task { @MainActor in self?.refreshConversationBadge() } },
                         totalUnreadCountChanged: { [weak self] count in
+                            Task { @MainActor in self?.refreshConversationBadge() }
+                        },
+                        unreadCountChangedByFilter: { [weak self] filter, count in
+                            guard filter.ignoreMuted else { return }
                             Task { @MainActor in self?.conversationHasUnread = count > 0 }
                         }
                     )
@@ -83,7 +93,9 @@ final class AppRouteState: ObservableObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.contactHasUnread = false }
+            Task { @MainActor [weak self] in
+                self?.contactHasUnread = false
+            }
         }
     }
 
@@ -94,9 +106,38 @@ final class AppRouteState: ObservableObject {
 
     private func refreshConversationBadge() {
         if IMKitClient.instance.isV2CloudConversationEnabled {
-            conversationHasUnread = ConversationRepo.shared.getTotalUnreadCount() > 0
+            if sessionUnreadFilter == nil {
+                let filter = V2NIMConversationFilter()
+                filter.ignoreMuted = true
+                sessionUnreadFilter = filter
+                ConversationRepo.shared.subscribeUnreadCountByFilter(filter) { _ in }
+            }
+            guard let filter = sessionUnreadFilter else { return }
+            ConversationRepo.shared.getUnreadCountByFilter(filter) { [weak self] count, error in
+                guard error == nil else { return }
+                Task { @MainActor in self?.conversationHasUnread = (count ?? 0) > 0 }
+            }
         } else {
-            conversationHasUnread = LocalConversationRepo.shared.getTotalUnreadCount() > 0
+            if localSessionUnreadFilter == nil {
+                let filter = V2NIMLocalConversationFilter()
+                filter.ignoreMuted = true
+                localSessionUnreadFilter = filter
+                LocalConversationRepo.shared.addUnreadCountChangeObserver(filter) { _ in }
+            }
+            guard let filter = localSessionUnreadFilter else { return }
+            LocalConversationRepo.shared.getUnreadCountByFilter(filter) { [weak self] count, error in
+                guard error == nil else { return }
+                Task { @MainActor in self?.conversationHasUnread = (count ?? 0) > 0 }
+            }
+        }
+    }
+
+    deinit {
+        if let filter = sessionUnreadFilter {
+            ConversationRepo.shared.unsubscribeUnreadCountByFilter(filter) { _ in }
+        }
+        if let filter = localSessionUnreadFilter {
+            LocalConversationRepo.shared.unsubscribeUnreadCountByFilter(filter)
         }
     }
 

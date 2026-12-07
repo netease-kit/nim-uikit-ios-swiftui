@@ -62,6 +62,8 @@ public final class TeamMemberListViewModel: ObservableObject {
     if !hasLoadedMembers {
       state.phase = .loading
     }
+    state.isLoadingMembers = true
+    state.memberLoadErrorMessage = nil
     trace("load begin teamId=\(teamId) scope=\(scope) cached=\(hasLoadedMembers) generation=\(generation)")
     scheduleLoadTimeout(generation: generation, hasLoadedMembers: hasLoadedMembers)
 
@@ -69,8 +71,14 @@ public final class TeamMemberListViewModel: ObservableObject {
       teamId: teamId,
       teamType: teamType,
       scope: scope,
-      fetchUserInfo: false,
-      forceRefresh: forceRefresh
+      fetchUserInfo: true,
+      forceRefresh: forceRefresh,
+      progress: { [weak self] update in
+        Task { @MainActor in
+          guard let self, self.loadGeneration == generation else { return }
+          self.applyProgress(update)
+        }
+      }
     ) { [weak self] snapshot, error in
       Task { @MainActor in
         guard let self, self.loadGeneration == generation else {
@@ -78,12 +86,16 @@ public final class TeamMemberListViewModel: ObservableObject {
         }
         self.trace("load callback teamId=\(self.teamId) members=\(snapshot?.members.count ?? -1) hasError=\(error != nil) generation=\(generation)")
         if let error {
-          if !hasLoadedMembers {
+          self.state.isLoadingMembers = false
+          self.state.memberLoadErrorMessage = self.message(for: error)
+          if self.state.members.isEmpty {
             self.state.phase = .failed(self.message(for: error))
           }
           self.state.toast = NETeamToastState(message: self.message(for: error), style: .error)
           return
         }
+        self.state.isLoadingMembers = false
+        self.state.memberLoadErrorMessage = nil
         self.apply(snapshot, phase: .loaded)
         self.trace("load loaded teamId=\(self.teamId) members=\(self.state.members.count)")
       }
@@ -480,19 +492,29 @@ public final class TeamMemberListViewModel: ObservableObject {
       teamId: teamId,
       teamType: teamType,
       scope: scope,
-      fetchUserInfo: false,
-      forceRefresh: true
+      fetchUserInfo: true,
+      forceRefresh: true,
+      progress: { [weak self] update in
+        Task { @MainActor in
+          guard let self, self.refreshGeneration == generation else { return }
+          self.applyProgress(update)
+        }
+      }
     ) { [weak self] snapshot, error in
       Task { @MainActor in
         guard let self, self.refreshGeneration == generation else {
           return
         }
         if let error {
+          self.state.isLoadingMembers = false
+          self.state.memberLoadErrorMessage = self.message(for: error)
           if error.code == teamNotExistCode {
             self.failForMissingTeam()
           }
           return
         }
+        self.state.isLoadingMembers = false
+        self.state.memberLoadErrorMessage = nil
         self.apply(snapshot)
       }
     }
@@ -511,6 +533,11 @@ public final class TeamMemberListViewModel: ObservableObject {
       self.trace("load timeout teamId=\(self.teamId) generation=\(generation)")
       self.state.phase = .failed(
         NETeamUIKitSwiftUIBundle.localized(NETeamLocalizableKey.failedOperation, value: "Operation failed")
+      )
+      self.state.isLoadingMembers = false
+      self.state.memberLoadErrorMessage = NETeamUIKitSwiftUIBundle.localized(
+        NETeamLocalizableKey.failedOperation,
+        value: "Operation failed"
       )
     }
   }
@@ -548,6 +575,34 @@ public final class TeamMemberListViewModel: ObservableObject {
       nextState.phase = phase
     }
     cacheMembers(members)
+    if state != nextState {
+      state = nextState
+    }
+  }
+
+  private func applyProgress(_ update: NETeamSwiftUIMemberListProgress) {
+    guard update.teamId == teamId else { return }
+    let members = sortedMembers(update.members.filter { !suppressedMemberAccountIds.contains($0.accountId) })
+    var nextState = state
+    if !members.isEmpty || update.phase == .finished {
+      nextState.members = members
+    }
+    nextState.filteredMembers = filteredMembers(in: nextState.members, searchText: nextState.searchText)
+    if update.phase == .loading {
+      nextState.isLoadingMembers = true
+      nextState.memberLoadErrorMessage = nil
+      nextState.phase = nextState.members.isEmpty ? .loading : .loaded
+    } else if update.phase == .failed {
+      let errorMessage = message(for: update.error ?? NSError(domain: "NETeamUIKitSwiftUI", code: -1))
+      nextState.isLoadingMembers = false
+      nextState.memberLoadErrorMessage = errorMessage
+      nextState.phase = nextState.members.isEmpty ? .failed(errorMessage) : .loaded
+    } else if update.phase == .finished {
+      nextState.isLoadingMembers = false
+      nextState.memberLoadErrorMessage = nil
+      nextState.phase = .loaded
+    }
+    cacheMembers(nextState.members)
     if state != nextState {
       state = nextState
     }
@@ -634,6 +689,12 @@ public final class TeamMemberListViewModel: ObservableObject {
     if next.teamNick?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
       next.teamNick = existing.teamNick
     }
+    if next.friendAlias?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+      next.friendAlias = existing.friendAlias
+    }
+    if next.userNickname?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+      next.userNickname = existing.userNickname
+    }
     return next
   }
 
@@ -652,6 +713,8 @@ public final class TeamMemberListViewModel: ObservableObject {
       return members
         .filter { $0.role == .manager }
         .sorted(by: memberOrder)
+    @unknown default:
+      return members.sorted(by: memberOrder)
     }
   }
 
@@ -660,7 +723,7 @@ public final class TeamMemberListViewModel: ObservableObject {
     if left.joinTime != right.joinTime {
       return left.joinTime < right.joinTime
     }
-    return left.accountId.localizedCompare(right.accountId) == .orderedAscending
+    return left.accountId < right.accountId
   }
 
   private func rolePriority(_ role: NETeamSwiftUIMemberRole) -> Int {
@@ -694,7 +757,13 @@ public final class TeamMemberListViewModel: ObservableObject {
       return []
     }
     return members.filter { member in
-      member.displayName.localizedCaseInsensitiveContains(keyword)
+      NETeamMemberSearchMatcher.matches(
+        keyword: keyword,
+        teamNick: member.teamNick,
+        friendAlias: member.friendAlias,
+        userNickname: member.userNickname,
+        accountId: member.accountId
+      )
     }
   }
 
@@ -729,6 +798,8 @@ private extension NETeamSwiftUITeamType {
       return "normal"
     case .superTeam:
       return "superTeam"
+    @unknown default:
+      return "normal"
     }
   }
 }
@@ -740,6 +811,8 @@ private extension NETeamSwiftUIMemberListScope {
       return "all"
     case .managers:
       return "managers"
+    @unknown default:
+      return "all"
     }
   }
 }

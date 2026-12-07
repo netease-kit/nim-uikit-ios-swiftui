@@ -59,6 +59,7 @@ extension BotSubSessionRowState {
 }
 
 public struct BotSubSessionRenameState: Identifiable, Equatable {
+  let presentationOccurrenceID = UUID()
   public var id: String
   public var row: BotSubSessionRowState
   public var name: String
@@ -75,9 +76,15 @@ public struct BotSubSessionRenameState: Identifiable, Equatable {
     self.error = error
     self.isSaving = isSaving
   }
+
+  public static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.id == rhs.id && lhs.row == rhs.row && lhs.name == rhs.name &&
+      lhs.error == rhs.error && lhs.isSaving == rhs.isSaving
+  }
 }
 
 public struct BotSubSessionDeleteState: Equatable {
+  let presentationOccurrenceID = UUID()
   public var row: BotSubSessionRowState
   public var isDeleting: Bool
 
@@ -85,5 +92,9 @@ public struct BotSubSessionDeleteState: Equatable {
               isDeleting: Bool = false) {
     self.row = row
     self.isDeleting = isDeleting
+  }
+
+  public static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.row == rhs.row && lhs.isDeleting == rhs.isDeleting
   }
 }

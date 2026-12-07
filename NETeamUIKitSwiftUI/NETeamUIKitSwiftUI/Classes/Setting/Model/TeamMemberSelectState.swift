@@ -16,6 +16,8 @@ public struct TeamMemberSelectState: Equatable {
   public var canSubmit: Bool
   public var isSubmitting: Bool
   public var didSubmit: Bool
+  public var isLoadingMembers: Bool
+  public var memberLoadErrorMessage: String?
   public var toast: NETeamToastState?
 
   public init(phase: NETeamAsyncPhase = .idle,
@@ -28,6 +30,8 @@ public struct TeamMemberSelectState: Equatable {
               canSubmit: Bool = false,
               isSubmitting: Bool = false,
               didSubmit: Bool = false,
+              isLoadingMembers: Bool = false,
+              memberLoadErrorMessage: String? = nil,
               toast: NETeamToastState? = nil) {
     self.phase = phase
     self.members = members
@@ -39,6 +43,8 @@ public struct TeamMemberSelectState: Equatable {
     self.canSubmit = canSubmit
     self.isSubmitting = isSubmitting
     self.didSubmit = didSubmit
+    self.isLoadingMembers = isLoadingMembers
+    self.memberLoadErrorMessage = memberLoadErrorMessage
     self.toast = toast
   }
 

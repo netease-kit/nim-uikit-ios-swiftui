@@ -50,7 +50,8 @@ public struct TeamManageRowView: View {
         subtitle: row.subtitle,
         token: token,
         isEnabled: row.isEnabled,
-        minHeight: token.rowHeight,
+        // Swift TeamManagerViewModel.manager.rowHeight = 56。
+        minHeight: row.kind == .managerList ? 56 : token.rowHeight,
         leadingPadding: titleLeadingInset,
         trailingPadding: accessoryTrailingInset,
         verticalPadding: 0,

@@ -18,6 +18,8 @@ public enum TopMessageSource: Equatable {
 }
 
 public struct TopMessageState: Equatable, Identifiable {
+  public var presentationMessageID: String? = nil
+  var uiID: String { row?.uiID ?? presentationMessageID ?? id }
   public var id: String
   public var title: String
   public var subtitle: String?
@@ -38,6 +40,7 @@ public struct TopMessageState: Equatable, Identifiable {
 }
 
 public struct NewMessageIndicatorState: Equatable {
+  public var firstPresentationID: String? = nil
   public var count: Int
   public var firstMessageId: String?
   public var requiresLatestReload: Bool
@@ -70,6 +73,8 @@ public enum ChatTimelineScrollAnchor: String, Equatable {
 }
 
 public struct ChatTimelineScrollTarget: Equatable, Identifiable {
+  public var presentationMessageID: String? = nil
+  var uiMessageID: String { presentationMessageID ?? messageId }
   public enum Reason: String, Equatable {
     case normal
     case initialLatest
@@ -104,45 +109,6 @@ public struct ChatTimelineScrollTarget: Equatable, Identifiable {
 
   public var ageMilliseconds: Int {
     Int((ProcessInfo.processInfo.systemUptime - createdAtUptime) * 1000)
-  }
-}
-
-public struct ChatTranslationLanguageState: Equatable, Identifiable {
-  public var id: String { code }
-  public var code: String
-  public var title: String
-
-  public init(code: String, title: String) {
-    self.code = code
-    self.title = title
-  }
-}
-
-public enum ChatInputTranslationPhase: Equatable {
-  case idle
-  case translating
-  case translated
-}
-
-public struct ChatInputTranslationState: Equatable, Identifiable {
-  public var id: String
-  public var selectedLanguage: String
-  public var languages: [ChatTranslationLanguageState]
-  public var phase: ChatInputTranslationPhase
-  public var translatedText: String
-  public var requestId: String?
-
-  public init(selectedLanguage: String,
-              languages: [ChatTranslationLanguageState],
-              phase: ChatInputTranslationPhase = .idle,
-              translatedText: String = "",
-              requestId: String? = nil) {
-    id = "inputTranslation"
-    self.selectedLanguage = selectedLanguage
-    self.languages = languages
-    self.phase = phase
-    self.translatedText = translatedText
-    self.requestId = requestId
   }
 }
 
@@ -322,15 +288,19 @@ public struct ChatOperationDescriptor: Identifiable, Equatable {
 }
 
 public struct OperationMenuState: Equatable {
+  public var presentationMessageID: String? = nil
+  var uiMessageID: String { presentationMessageID ?? messageId }
   public var messageId: String
   public var descriptors: [ChatOperationDescriptor]
 
-  public init(messageId: String, descriptors: [ChatOperationDescriptor]) {
+  public init(messageId: String,
+              descriptors: [ChatOperationDescriptor]) {
     self.messageId = messageId
     self.descriptors = descriptors
   }
 
-  public init(messageId: String, operations: [MessageOperation]) {
+  public init(messageId: String,
+              operations: [MessageOperation]) {
     self.init(
       messageId: messageId,
       descriptors: operations.map { ChatOperationDescriptor(operation: $0) }
@@ -409,6 +379,8 @@ public enum ChatAudioPlaybackPhase: Equatable {
 }
 
 public struct ChatAudioPlaybackState: Equatable {
+  public var presentationMessageID: String? = nil
+  var uiMessageID: String? { presentationMessageID ?? messageId }
   public var messageId: String?
   public var phase: ChatAudioPlaybackPhase
 
@@ -546,6 +518,11 @@ public struct P2PChatPresenceState: Equatable {
 }
 
 public struct ChatSessionState: Equatable {
+  var pendingActionPresentation: ChatPendingActionPresentation? = nil
+  var legacyPendingPresentationTargets: ChatLegacyPendingPresentationTargets? = nil
+  var visiblePresentationAnchorID: String? = nil
+  var oldestPresentationAnchorID: String? = nil
+  var newestPresentationAnchorID: String? = nil
   public var phase: NEChatKitLoadPhase
   public var isLoadingOlder: Bool
   public var isLoadingNewer: Bool
@@ -569,7 +546,6 @@ public struct ChatSessionState: Equatable {
   public var clientRuntime: ChatClientRuntimeState
   public var topic: ChatTopicState?
   public var p2pPresence: P2PChatPresenceState
-  public var inputTranslation: ChatInputTranslationState?
   public var forwardSheet: ChatForwardSheetState?
   public var pendingConfirmation: ChatPendingConfirmation?
   public var teamLifecycleAlert: ChatTeamLifecycleAlertState?
@@ -599,7 +575,6 @@ public struct ChatSessionState: Equatable {
               clientRuntime: ChatClientRuntimeState = ChatClientRuntimeState(),
               topic: ChatTopicState? = nil,
               p2pPresence: P2PChatPresenceState = P2PChatPresenceState(),
-              inputTranslation: ChatInputTranslationState? = nil,
               forwardSheet: ChatForwardSheetState? = nil,
               pendingConfirmation: ChatPendingConfirmation? = nil,
               teamLifecycleAlert: ChatTeamLifecycleAlertState? = nil,
@@ -628,7 +603,6 @@ public struct ChatSessionState: Equatable {
     self.clientRuntime = clientRuntime
     self.topic = topic
     self.p2pPresence = p2pPresence
-    self.inputTranslation = inputTranslation
     self.forwardSheet = forwardSheet
     self.pendingConfirmation = pendingConfirmation
     self.teamLifecycleAlert = teamLifecycleAlert

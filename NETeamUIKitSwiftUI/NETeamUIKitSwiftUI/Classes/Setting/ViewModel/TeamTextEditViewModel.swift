@@ -5,7 +5,7 @@
 import Combine
 import Foundation
 import NEChatKit
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 
 @MainActor
 public final class TeamTextEditViewModel: ObservableObject {
@@ -74,6 +74,7 @@ public final class TeamTextEditViewModel: ObservableObject {
   }
 
   public func updateText(_ text: String) {
+    guard field == .introduce || text.rangeOfCharacter(from: .newlines) == nil else { return }
     state.text = NECommonTextLimit.limitedUTF16(text, limit: field.limit)
   }
 

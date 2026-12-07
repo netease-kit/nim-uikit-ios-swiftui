@@ -32,6 +32,8 @@ public struct ChatTextPreviewView: View {
           previewContent
             .padding(.horizontal, 20)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .onTapGesture(perform: closePreview)
 
           dismissSpacer
         }
@@ -60,13 +62,7 @@ public struct ChatTextPreviewView: View {
     Color.clear
       .frame(maxWidth: .infinity, minHeight: 20)
       .contentShape(Rectangle())
-      .onTapGesture {
-        if let chatRouteBackAction {
-          chatRouteBackAction()
-        } else {
-          dismiss()
-        }
-      }
+      .onTapGesture(perform: closePreview)
   }
 
   private var previewContent: some View {
@@ -116,6 +112,14 @@ public struct ChatTextPreviewView: View {
       return
     }
     onOpenURL(url, displayText, preview)
+  }
+
+  private func closePreview() {
+    if let chatRouteBackAction {
+      chatRouteBackAction()
+    } else {
+      dismiss()
+    }
   }
 
   private var browserRouteIsPresentedBinding: Binding<Bool> {
