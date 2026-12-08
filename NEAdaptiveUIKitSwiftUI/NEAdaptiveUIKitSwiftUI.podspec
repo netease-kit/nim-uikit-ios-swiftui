@@ -10,7 +10,7 @@ Pod::Spec.new do |spec|
   spec.ios.deployment_target = YXConfig.deployment_target
   spec.swift_version = YXConfig.swift_version
   spec.source       = { :git => '', :tag => spec.version.to_s }
-  spec.source_files = 'NEAdaptiveUIKitSwiftUI/Classes/**/*'
+  spec.source_files = ['NEAdaptiveUIKitSwiftUI/Classes/**/*', 'AutoReport/**/*.m']
   YXConfig.pod_target_xcconfig(spec)
 
   spec.dependency 'NEBaseUIKitSwiftUI'
