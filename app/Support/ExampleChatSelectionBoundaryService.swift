@@ -4,7 +4,7 @@
 
 import NEChatKit
 import NEChatUIKitSwiftUI
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import NEContactUIKitSwiftUI
 import NEConversationUIKitSwiftUI
 import NETeamUIKitSwiftUI
@@ -68,6 +68,12 @@ enum ExampleForwardSourceNameResolver {
     }
 }
 
+struct ExampleOwnedDiscussSelectionTicket: Equatable {
+    let owner: ChatPresentationOwner
+    let transitionID: UUID
+    let endpointIdentity: ObjectIdentifier
+}
+
 @MainActor
 final class ExampleChatSelectionBoundaryService: ObservableObject {
     static let shared = ExampleChatSelectionBoundaryService()
@@ -75,7 +81,20 @@ final class ExampleChatSelectionBoundaryService: ObservableObject {
     @Published var route: ExampleChatSelectionRoute?
 
     private var mentionCompletions = [String: (Result<ChatMentionSelectionResult, Error>) -> Void]()
-    private var discussCompletions = [String: (Result<ChatP2PDiscussSelectionResult, Error>) -> Void]()
+    private struct OwnedDiscussMetadata {
+        let ticket: ExampleOwnedDiscussSelectionTicket
+        let pageOccurrenceID: UUID
+        let source: NEAdaptivePresentationSource
+        let routeID: String
+        let isCurrent: () -> Bool
+    }
+
+    private struct DiscussCompletion {
+        let callback: (Result<ChatP2PDiscussSelectionResult, Error>) -> Void
+        let owned: OwnedDiscussMetadata?
+    }
+
+    private var discussCompletions = [String: DiscussCompletion]()
     private var forwardCompletions = [String: (Result<ChatForwardSelectionResult, Error>) -> Void]()
     private var teamInviteCompletions = [String: (Result<TeamMemberInviteSelectionResult, Error>) -> Void]()
 
@@ -95,9 +114,88 @@ final class ExampleChatSelectionBoundaryService: ObservableObject {
         ExampleChatP2PDiscussSelectionHandler { [weak self] request, completion in
             Task { @MainActor in
                 let route = ExampleChatSelectionRoute.p2pDiscuss(request)
-                self?.discussCompletions[route.id] = completion
+                self?.discussCompletions[route.id] = .init(callback: completion, owned: nil)
                 self?.route = route
             }
+        }
+    }
+
+    func p2pDiscussSelectionHandler(ticket: ExampleOwnedDiscussSelectionTicket,
+                                    isCurrent: @escaping () -> Bool) -> ChatP2PDiscussSelectionHandling {
+        ExampleOwnedChatP2PDiscussSelectionHandler(
+            legacy: p2pDiscussSelectionHandler,
+            owned: { [weak self] request, source, pageOccurrenceID, completion in
+                guard let self, isCurrent(), source.isCurrent() else {
+                    completion(.success(.init(selectedAccountIds: [])))
+                    return
+                }
+                let pendingRoute = ExampleChatSelectionRoute.p2pDiscuss(request)
+                let metadata = OwnedDiscussMetadata(ticket: ticket, pageOccurrenceID: pageOccurrenceID,
+                    source: source, routeID: pendingRoute.id, isCurrent: isCurrent)
+                // The original completion table is the sole owner, including
+                // the interval before the existing asynchronous publication.
+                self.discussCompletions[pendingRoute.id] = .init(callback: completion, owned: metadata)
+                Task { @MainActor in
+                    guard let current = self.discussCompletions[pendingRoute.id]?.owned,
+                          current.ticket == ticket, current.pageOccurrenceID == pageOccurrenceID,
+                          current.routeID == pendingRoute.id, current.source.id == source.id else { return }
+                    guard current.isCurrent(), current.source.isCurrent(), self.route == nil else {
+                        self.cancelDiscuss(routeID: pendingRoute.id, ticket: ticket,
+                                           pageOccurrenceID: pageOccurrenceID)
+                        return
+                    }
+                    self.route = pendingRoute
+                }
+            },
+            cancel: { [weak self] pageOccurrenceID in
+                self?.cancelDiscuss(ticket: ticket, pageOccurrenceID: pageOccurrenceID)
+            }
+        )
+    }
+
+    func ownedDiscussChild(ticket: ExampleOwnedDiscussSelectionTicket,
+                           pageOccurrenceID: UUID,
+                           chatToken: ChatThemeToken) -> NEChatOwnedDiscussSelectionChild? {
+        guard let route, case .p2pDiscuss = route,
+              let metadata = discussCompletions[route.id]?.owned,
+              metadata.ticket == ticket, metadata.pageOccurrenceID == pageOccurrenceID,
+              metadata.routeID == route.id,
+              metadata.isCurrent(), metadata.source.isCurrent() else { return nil }
+        return .init(id: route.id,
+            content: AnyView(ExampleChatSelectionDestinationView(route: route,
+                chatToken: chatToken, service: self)),
+            cancel: { [weak self] in
+                self?.cancelDiscuss(routeID: route.id, ticket: ticket,
+                                    pageOccurrenceID: pageOccurrenceID)
+            })
+    }
+
+    func cancelDiscuss(routeID: String, ticket: ExampleOwnedDiscussSelectionTicket,
+                       pageOccurrenceID: UUID) {
+        guard let metadata = discussCompletions[routeID]?.owned,
+              metadata.ticket == ticket, metadata.pageOccurrenceID == pageOccurrenceID,
+              metadata.routeID == routeID else { return }
+        completeDiscuss(routeId: routeID, result: nil)
+    }
+
+    func cancelDiscuss(ticket: ExampleOwnedDiscussSelectionTicket) {
+        let pending = discussCompletions.compactMap { routeID, record -> (String, UUID)? in
+            guard let owned = record.owned, owned.ticket == ticket else { return nil }
+            return (routeID, owned.pageOccurrenceID)
+        }
+        for (routeID, pageOccurrenceID) in pending {
+            cancelDiscuss(routeID: routeID, ticket: ticket, pageOccurrenceID: pageOccurrenceID)
+        }
+    }
+
+    func cancelDiscuss(ticket: ExampleOwnedDiscussSelectionTicket, pageOccurrenceID: UUID) {
+        let routeIDs = discussCompletions.compactMap { routeID, record -> String? in
+            guard let owned = record.owned, owned.ticket == ticket,
+                  owned.pageOccurrenceID == pageOccurrenceID else { return nil }
+            return routeID
+        }
+        for routeID in routeIDs {
+            cancelDiscuss(routeID: routeID, ticket: ticket, pageOccurrenceID: pageOccurrenceID)
         }
     }
 
@@ -132,7 +230,9 @@ final class ExampleChatSelectionBoundaryService: ObservableObject {
     }
 
     func completeDiscuss(routeId: String, result: ChatP2PDiscussSelectionResult?) {
-        discussCompletions.removeValue(forKey: routeId)?(.success(result ?? ChatP2PDiscussSelectionResult(selectedAccountIds: [])))
+        guard let record = discussCompletions.removeValue(forKey: routeId) else { return }
+        // Consume before invoking external code; preserve completion-before-pop.
+        record.callback(.success(result ?? ChatP2PDiscussSelectionResult(selectedAccountIds: [])))
         if route?.id == routeId {
             route = nil
         }
@@ -199,6 +299,40 @@ private struct ExampleChatP2PDiscussSelectionHandler: ChatP2PDiscussSelectionHan
     }
 }
 
+private struct ExampleOwnedChatP2PDiscussSelectionHandler: ChatP2PDiscussOwnedSelectionHandling {
+    private let legacy: ChatP2PDiscussSelectionHandling
+    private let owned: @MainActor (ChatP2PDiscussSelectionRequest, NEAdaptivePresentationSource, UUID,
+                                  @escaping (Result<ChatP2PDiscussSelectionResult, Error>) -> Void) -> Void
+    private let cancel: @MainActor (UUID) -> Void
+
+    init(legacy: ChatP2PDiscussSelectionHandling,
+         owned: @escaping @MainActor (ChatP2PDiscussSelectionRequest, NEAdaptivePresentationSource, UUID,
+                                     @escaping (Result<ChatP2PDiscussSelectionResult, Error>) -> Void) -> Void,
+         cancel: @escaping @MainActor (UUID) -> Void) {
+        self.legacy = legacy
+        self.owned = owned
+        self.cancel = cancel
+    }
+
+    func selectDiscussMembers(request: ChatP2PDiscussSelectionRequest,
+                              completion: @escaping (Result<ChatP2PDiscussSelectionResult, Error>) -> Void) {
+        legacy.selectDiscussMembers(request: request, completion: completion)
+    }
+
+    @MainActor
+    func selectDiscussMembers(request: ChatP2PDiscussSelectionRequest,
+                              source: NEAdaptivePresentationSource,
+                              pageOccurrenceID: UUID,
+                              completion: @escaping (Result<ChatP2PDiscussSelectionResult, Error>) -> Void) {
+        owned(request, source, pageOccurrenceID, completion)
+    }
+
+    @MainActor
+    func cancelDiscussMembers(pageOccurrenceID: UUID) {
+        cancel(pageOccurrenceID)
+    }
+}
+
 struct ExampleChatSelectionDestinationView: View {
     var route: ExampleChatSelectionRoute
     var chatToken: ChatThemeToken
@@ -217,15 +351,15 @@ struct ExampleChatSelectionDestinationView: View {
         }
     }
 
+    @MainActor
     private func mentionSelectionView(request: ChatMentionSelectionRequest,
                                       routeId: String) -> AnyView {
         switch request.source {
         case .teamMembers:
             return AnyView(
-                ExampleTeamMentionSelectionView(
-                    routeId: routeId,
+                ChatTeamMentionSelectionView(
                     request: request,
-                    token: teamToken
+                    token: chatToken
                 ) { result in
                     service.completeMention(routeId: routeId, result: result)
                 }
@@ -241,9 +375,12 @@ struct ExampleChatSelectionDestinationView: View {
                 }
                 .toolbar(.hidden, for: .tabBar)
             )
+        @unknown default:
+            return AnyView(EmptyView())
         }
     }
 
+    @MainActor
     private func discussSelectionView(request: ChatP2PDiscussSelectionRequest,
                                       routeId: String) -> some View {
         ContactSelectionView(
@@ -269,6 +406,7 @@ struct ExampleChatSelectionDestinationView: View {
         .toolbar(.hidden, for: .tabBar)
     }
 
+    @MainActor
     private func forwardSelectionView(request: ChatForwardRequest,
                                       routeId: String) -> some View {
         ExampleForwardSelectionView(
@@ -281,12 +419,13 @@ struct ExampleChatSelectionDestinationView: View {
         .toolbar(.hidden, for: .tabBar)
     }
 
+    @MainActor
     private func teamInviteSelectionView(request: TeamMemberInviteSelectionRequest,
                                          routeId: String) -> some View {
         ContactSelectionView(
             viewModel: ContactSelectionViewModel(
                 context: ContactSelectionContext(
-                    title: NETeamUIKitSwiftUIBundle.localized("invite_member", value: "Invite Member"),
+                    title: NEContactUIKitSwiftUIBundle.localized("select", value: "Select"),
                     filterAccountIds: Set(request.existingAccountIds + [IMKitClient.instance.account()]),
                     limit: min(request.remainingInviteCount, inviteNumberLimit),
                     allowsAIUsers: request.allowsAIUserInvite
@@ -311,13 +450,13 @@ struct ExampleChatSelectionDestinationView: View {
         chatToken.styleMode == .fun ? .fun : .normal
     }
 
-    private var teamToken: NETeamThemeToken {
-        chatToken.styleMode == .fun ? FunTeamThemeToken.default : NormalTeamThemeToken.default
-    }
 }
 
 struct ExampleForwardSelectionView: View {
     private let selectionLimit = 9
+    @Environment(\.neAdaptiveViewport) private var adaptiveViewport
+
+    private var usesRailActions: Bool { adaptiveViewport != nil }
 
     var routeId: String
     var request: ChatForwardRequest
@@ -326,6 +465,44 @@ struct ExampleForwardSelectionView: View {
 
     @StateObject private var viewModel = ExampleForwardSelectionViewModel()
     @State private var pendingForwardRoute: ConversationRouteContext?
+
+    private var forwardConfirmVisible: Bool {
+        (pendingForwardRow != nil && pendingForwardRoute != nil) || !pendingForwardRows.isEmpty
+    }
+
+    @ViewBuilder
+    private var forwardConfirmOverlay: some View {
+        if let pendingForwardRow, pendingForwardRoute != nil {
+            ExampleForwardConfirmOverlay(
+                rows: [pendingForwardRow],
+                request: request,
+                token: token,
+                comment: $forwardComment,
+                onCancel: {
+                    pendingForwardRoute = nil
+                    self.pendingForwardRow = nil
+                    forwardComment = ""
+                },
+                onSend: {
+                    sendPendingForward()
+                }
+            )
+        } else if !pendingForwardRows.isEmpty {
+            ExampleForwardConfirmOverlay(
+                rows: pendingForwardRows,
+                request: request,
+                token: token,
+                comment: $forwardComment,
+                onCancel: {
+                    pendingForwardRows = []
+                    forwardComment = ""
+                },
+                onSend: {
+                    sendPendingForward()
+                }
+            )
+        }
+    }
     @State private var pendingForwardRow: ExampleForwardSelectionRow?
     @State private var pendingForwardRows = [ExampleForwardSelectionRow]()
     @State private var isMultiSelecting = false
@@ -355,6 +532,19 @@ struct ExampleForwardSelectionView: View {
         .ignoresSafeArea(.keyboard, edges: .bottom)
         .onAppear {
             viewModel.load()
+            syncRailAction()
+        }
+        .onChange(of: railKey) { _ in syncRailAction() }
+        .onChange(of: forwardConfirmVisible) { visible in
+            if visible {
+                ExampleForwardConfirmCenter.shared.show(AnyView(forwardConfirmOverlay))
+            } else {
+                ExampleForwardConfirmCenter.shared.clear()
+            }
+        }
+        .onDisappear {
+            ExampleForwardConfirmCenter.shared.clear()
+            NEAdaptiveRailHeaderActionCenter.shared.clear(owner: "forwardSelection")
         }
         .neCommonTransientOverlay(viewModel.toast, placement: .top, topPadding: 52, onDismiss: { viewModel.consumeToast($0) }) { toast in
             Text(toast.message)
@@ -364,101 +554,112 @@ struct ExampleForwardSelectionView: View {
                 .padding(.vertical, 9)
                 .background(Color.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
-        .overlay {
-            if let pendingForwardRow, pendingForwardRoute != nil {
-                ExampleForwardConfirmOverlay(
-                    rows: [pendingForwardRow],
-                    request: request,
+        .modifier(SelectedRowsPresenter(
+            isPresented: $showsSelectedRows,
+            page: {
+                ExampleForwardSelectedRowsView(
+                    rows: selectedRows,
                     token: token,
-                    comment: $forwardComment,
-                    onCancel: {
-                        pendingForwardRoute = nil
-                        self.pendingForwardRow = nil
-                        forwardComment = ""
-                    },
-                    onSend: {
-                        sendPendingForward()
-                    }
-                )
-            } else if !pendingForwardRows.isEmpty {
-                ExampleForwardConfirmOverlay(
-                    rows: pendingForwardRows,
-                    request: request,
-                    token: token,
-                    comment: $forwardComment,
-                    onCancel: {
-                        pendingForwardRows = []
-                        forwardComment = ""
-                    },
-                    onSend: {
-                        sendPendingForward()
+                    onRemove: { row in
+                        selectedRows.removeAll { $0.route.conversationId == row.route.conversationId }
                     }
                 )
             }
-        }
-        .fullScreenCover(isPresented: $showsSelectedRows) {
-            ExampleForwardSelectedRowsView(
-                rows: selectedRows,
-                token: token,
-                onRemove: { row in
-                    selectedRows.removeAll { $0.route.conversationId == row.route.conversationId }
-                }
-            )
-        }
+        ))
     }
 
     private var titleBar: some View {
-        ZStack {
-            HStack {
-                Button {
-                    finish(nil)
-                } label: {
-                    Text(NECommonUIKitSwiftUIBundle.localized("cancel", fallback: "Cancel"))
-                        .font(.system(size: 16))
-                        .foregroundColor(NEUIKitSwiftUIStyle.ColorToken.greyText)
-                        .frame(minWidth: 44, minHeight: 44, alignment: .leading)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-
-                Spacer()
-
-                if isMultiSelecting {
-                    Button {
-                        confirmSelectedRows()
-                    } label: {
-                        Text(sureButtonTitle)
-                            .font(.system(size: 16))
-                            .foregroundColor(selectedRows.isEmpty ? token.tertiaryTextColor : token.accentColor)
-                            .frame(minWidth: 76, minHeight: 44, alignment: .trailing)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(selectedRows.isEmpty)
-                    .accessibilityIdentifier("id.sureButton")
-                } else {
-                    Button {
-                        isMultiSelecting = true
-                    } label: {
-                        Text(NEContactUIKitSwiftUIBundle.localized("multi_select", value: "Multi-select"))
-                            .font(.system(size: 16))
-                            .foregroundColor(NEUIKitSwiftUIStyle.ColorToken.greyText)
-                            .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("id.multiSelect")
-                }
-            }
-            .padding(.horizontal, 16)
-
-            Text(NEContactUIKitSwiftUIBundle.localized("select", value: "Select"))
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundColor(token.primaryTextColor)
-                .lineLimit(1)
+        NECommonNavigationBarView(
+            title: NEContactUIKitSwiftUIBundle.localized("select", value: "Select"),
+            backAction: usesRailActions ? nil : { finish(nil) },
+            trailingWidth: 76,
+            backgroundColor: token.navigationBackground,
+            showsSeparator: false
+        ) {
+            trailingActionContent
+                .opacity(usesRailActions ? 0 : 1)
+                .allowsHitTesting(!usesRailActions)
         }
-        .frame(height: 50)
-        .background(token.navigationBackground)
+        .neAdaptiveCustomNavigationActions([adaptiveAction])
+        .neCommonTheme(exampleForwardCommonTheme)
+    }
+
+    @ViewBuilder
+    private var trailingActionContent: some View {
+        if isMultiSelecting {
+            Button {
+                confirmSelectedRows()
+            } label: {
+                Text(sureButtonTitle)
+                    .font(.system(size: 16))
+                    .foregroundColor(selectedRows.isEmpty ? token.tertiaryTextColor : token.accentColor)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(selectedRows.isEmpty)
+            .accessibilityIdentifier("id.sureButton")
+        } else {
+            Button {
+                isMultiSelecting = true
+            } label: {
+                Text(multiSelectTitle)
+                    .font(.system(size: 16))
+                    .foregroundColor(NEUIKitSwiftUIStyle.ColorToken.greyText)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("id.multiSelect")
+        }
+    }
+
+    private var railKey: String {
+        "\(usesRailActions)|\(isMultiSelecting)|\(selectedRows.count)|\(showsSelectedRows)"
+    }
+
+    private func syncRailAction() {
+        // 「已选」是压在转发选择页上的列内覆盖页：覆盖页拥有侧栏，返回应先
+        // 只关「已选」。转发页注册的「返回/多选/确定」会让 rail 把整个转发
+        // 流程取消掉，所以这一层打开时必须让位。
+        guard usesRailActions, !showsSelectedRows else {
+            NEAdaptiveRailHeaderActionCenter.shared.clear(owner: "forwardSelection")
+            return
+        }
+        NEAdaptiveRailHeaderActionCenter.shared.set([
+            NEAdaptiveRailHeaderAction(
+                id: "forward.back",
+                title: NEBaseUIKitSwiftUIBundle.localized("common_back", fallback: "Back"),
+                systemImage: "chevron.left"
+            ) { finish(nil) },
+            NEAdaptiveRailHeaderAction(
+                id: isMultiSelecting ? "forward.sure" : "forward.multi",
+                title: isMultiSelecting ? sureButtonTitle : multiSelectTitle,
+                isEnabled: !isMultiSelecting || !selectedRows.isEmpty
+            ) {
+                if isMultiSelecting {
+                    confirmSelectedRows()
+                } else {
+                    isMultiSelecting = true
+                }
+            },
+        ], owner: "forwardSelection")
+    }
+
+    private var multiSelectTitle: String {
+        NEContactUIKitSwiftUIBundle.localized("multi_select", value: "Multi-select")
+    }
+
+    private var adaptiveAction: NEAdaptiveNavigationAction {
+        if isMultiSelecting {
+            return NEAdaptiveNavigationAction(
+                label: NECommonNavigationAction(id: "forward.sure", title: sureButtonTitle),
+                isEnabled: !selectedRows.isEmpty,
+                perform: { confirmSelectedRows() })
+        }
+        return NEAdaptiveNavigationAction(
+            label: NECommonNavigationAction(id: "forward.multi", title: multiSelectTitle),
+            perform: { isMultiSelecting = true })
     }
 
     private var searchField: some View {
@@ -467,7 +668,7 @@ struct ExampleForwardSelectionView: View {
                 get: { viewModel.query },
                 set: { viewModel.updateQuery($0) }
             ),
-            placeholder: NECommonUIKitSwiftUIBundle.localized("search", fallback: "Search"),
+            placeholder: NEBaseUIKitSwiftUIBundle.localized("search", fallback: "Search"),
             height: 32,
             horizontalPadding: 12,
             onClear: { viewModel.clearQuery() }
@@ -670,7 +871,7 @@ struct ExampleForwardSelectionView: View {
     }
 
     private var sureButtonTitle: String {
-        let title = NECommonUIKitSwiftUIBundle.localized("sure", fallback: "OK")
+        let title = NEBaseUIKitSwiftUIBundle.localized("sure", fallback: "OK")
         guard !selectedRows.isEmpty else {
             return title
         }
@@ -726,7 +927,7 @@ struct ExampleForwardSelectionView: View {
         } else {
             VStack(spacing: 12) {
                 Image(NECommonPlaceholderImage.emptyImageName(kind: .user, styleMode: exampleForwardCommonTheme.styleMode),
-                      bundle: NECommonUIKitSwiftUIBundle.bundle)
+                      bundle: NEBaseUIKitSwiftUIBundle.bundle)
                     .renderingMode(.original)
                     .resizable()
                     .scaledToFit()
@@ -789,7 +990,7 @@ struct ExampleForwardSelectionView: View {
     }
 
     private func highlightedNoSearchResult(_ query: String) -> AttributedString {
-        let format = NECommonUIKitSwiftUIBundle.localized(
+        let format = NEBaseUIKitSwiftUIBundle.localized(
             "no_search_result",
             fallback: "No results related to \"%@\""
         )
@@ -815,23 +1016,28 @@ private struct ExampleForwardSelectedRowsView: View {
     var onRemove: (ExampleForwardSelectionRow) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.neAdaptiveViewport) private var adaptiveViewport
 
     var body: some View {
         VStack(spacing: 0) {
             ZStack {
                 HStack {
-                    Button {
-                        dismiss()
-                    } label: {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 20, weight: .semibold))
-                            .foregroundColor(token.primaryTextColor)
-                            .frame(width: 44, height: 44, alignment: .leading)
-                            .contentShape(Rectangle())
+                    // 自适应外壳把页内返回迁移到侧栏；这里再画一个会与 rail
+                    // 返回重复，且 `dismiss()` 对列内覆盖无效。
+                    if adaptiveViewport == nil {
+                        Button {
+                            dismiss()
+                        } label: {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 20, weight: .semibold))
+                                .foregroundColor(token.primaryTextColor)
+                                .frame(width: 44, height: 44, alignment: .leading)
+                                .contentShape(Rectangle())
+                        }
+                        .frame(minWidth: 44, minHeight: 44, alignment: .leading)
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(NEChatUIKitSwiftUIBundle.localized("back", value: "Back"))
                     }
-                    .frame(minWidth: 44, minHeight: 44, alignment: .leading)
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(NEChatUIKitSwiftUIBundle.localized("back", value: "Back"))
                     Spacer()
                 }
                 .padding(.horizontal, 20)
@@ -963,7 +1169,7 @@ private struct ExampleForwardConfirmOverlay: View {
 
                 HStack(spacing: 0) {
                     Button(action: onCancel) {
-                        Text(NECommonUIKitSwiftUIBundle.localized("cancel", fallback: "Cancel"))
+                        Text(NEBaseUIKitSwiftUIBundle.localized("cancel", fallback: "Cancel"))
                             .font(.system(size: 16))
                             .foregroundColor(NEUIKitSwiftUIStyle.ColorToken.greyText)
                             .frame(maxWidth: .infinity, minHeight: 51)
@@ -987,6 +1193,16 @@ private struct ExampleForwardConfirmOverlay: View {
             }
             .frame(width: 276, height: 250)
             .background(Color.white, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        // Swift 的转发确认弹窗在出现后对窗口 `endEditing`；覆盖层首次布局会
+        // 触发聊天输入框重挂载，不先收起键盘就会把首次点击留言框的焦点抢走。
+        .onAppear {
+          hideKeyboard()
+          NECommonChatFocusGate.shared.acquire()
+          NECommonKeyboard.dismissChatInputIfFocused()
+        }
+        .onDisappear {
+          NECommonChatFocusGate.shared.release()
         }
     }
 
@@ -1578,6 +1794,8 @@ private final class ExampleForwardSelectionViewModel: ObservableObject {
                 return next
             case .botSubSession, .topic, .history:
                 return row
+            @unknown default:
+                return row
             }
         }
         .sorted { $0.sortOrder > $1.sortOrder }
@@ -1656,16 +1874,10 @@ private struct ExampleAIMentionSelectionView: View {
                                             cornerRadius: 8,
                                             hashID: row.accountId
                                         )
-                                        VStack(alignment: .leading, spacing: 4) {
-                                            Text(row.displayName)
-                                                .font(.system(size: chatToken.incomingMessageFontSize))
-                                                .foregroundColor(chatToken.incomingTextColor)
-                                                .lineLimit(1)
-                                            Text(row.accountId)
-                                                .font(.system(size: 12))
-                                                .foregroundColor(chatToken.secondaryTextColor)
-                                                .lineLimit(1)
-                                        }
+                                        Text(row.displayName)
+                                            .font(.system(size: chatToken.incomingMessageFontSize))
+                                            .foregroundColor(chatToken.incomingTextColor)
+                                            .lineLimit(1)
                                         Spacer(minLength: 0)
                                     }
                                     .padding(.horizontal, 16)
@@ -1712,316 +1924,46 @@ private struct ExampleAIMentionRow: Identifiable {
     }
 }
 
-private struct ExampleTeamMentionSelectionView: View {
-    var routeId: String
-    var request: ChatMentionSelectionRequest
-    var token: NETeamThemeToken
-    var onComplete: (ChatMentionSelectionResult?) -> Void
 
-    @StateObject private var viewModel: ExampleTeamMentionSelectionViewModel
+/// 转发确认弹窗显示期间，Swift 的侧栏不可点击；这里把可见性暴露给自适应壳做同样的拦截。
+final class ExampleForwardConfirmCenter: ObservableObject {
+  static let shared = ExampleForwardConfirmCenter()
 
-    init(routeId: String,
-         request: ChatMentionSelectionRequest,
-         token: NETeamThemeToken,
-         onComplete: @escaping (ChatMentionSelectionResult?) -> Void) {
-        self.routeId = routeId
-        self.request = request
-        self.token = token
-        self.onComplete = onComplete
-        _viewModel = StateObject(wrappedValue: ExampleTeamMentionSelectionViewModel(request: request))
-    }
+  @Published private(set) var content: AnyView?
 
-    var body: some View {
-        ZStack(alignment: .top) {
-            token.pageBackground
-                .ignoresSafeArea()
+  private init() {}
 
-            VStack(spacing: 0) {
-                NECommonNavigationBarView(
-                    title: NEChatUIKitSwiftUIBundle.localized("user_select", value: "Select User"),
-                    backAction: { finish(nil) },
-                    backIcon: NECommonNavigationIconResource(
-                        assetName: "arrowDown",
-                        bundle: NEChatUIKitSwiftUIBundle.bundle
-                    ),
-                    backgroundColor: token.styleMode == .fun ? token.rowBackground : token.pageBackground,
-                    separatorColor: token.separator,
-                    showsSeparator: false
-                )
-                .neCommonTheme(commonToken)
+  func show(_ view: AnyView) {
+    content = view
+  }
 
-                content
-            }
-        }
-        .navigationBarBackButtonHidden(true)
-        .toolbar(.hidden, for: .navigationBar)
-        .onAppear {
-            viewModel.load()
-        }
-        .neCommonTransientOverlay(viewModel.toast, placement: .top, topPadding: 52, onDismiss: { viewModel.consumeToast($0) }) { toast in
-            Text(toast.message)
-                .font(.system(size: 14))
-                .foregroundColor(.white)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 9)
-                .background(Color.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        }
-    }
-
-    @ViewBuilder
-    private var content: some View {
-        switch viewModel.phase {
-        case .idle, .loading:
-            NECommonLoadingView(title: NEChatUIKitSwiftUIBundle.localized("loading", value: "Loading"))
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .neCommonTheme(commonToken)
-        case let .failed(message):
-            NECommonErrorStateView(
-                state: NECommonErrorState(
-                    textKey: "network_error",
-                    fallbackText: message,
-                    severity: .warning,
-                    retryable: true
-                ),
-                retry: { viewModel.load() }
-            )
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .neCommonTheme(commonToken)
-        case .loaded:
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    if request.allowsAllMembers {
-                        mentionButton(
-                            title: NEChatUIKitSwiftUIBundle.localized("user_select_all", value: "All"),
-                            subtitle: nil,
-                            avatarURL: nil,
-                            avatarName: nil,
-                            avatarImageName: token.styleMode == .fun ? "fun_at_all" : "chat_at_all",
-                            hashID: ChatMentionTargetState.allMembersAccountId
-                        ) {
-                            finish(ChatMentionSelectionResult(targets: [
-                                ChatMentionTargetState(accountId: ChatMentionTargetState.allMembersAccountId, isAllMembers: true),
-                            ]))
-                        }
-                    }
-
-                    ForEach(viewModel.members) { member in
-                        mentionButton(
-                            title: member.displayName,
-                            subtitle: member.accountId,
-                            avatarURL: member.avatarURL,
-                            avatarName: member.avatarName,
-                            hashID: member.accountId
-                        ) {
-                            finish(ChatMentionSelectionResult(targets: [
-                                ChatMentionTargetState(
-                                    accountId: member.accountId,
-                                    displayName: viewModel.mentionDisplayName(for: member)
-                                ),
-                            ]))
-                        }
-                    }
-                }
-                .padding(.bottom, 12)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .background(token.rowBackground)
-        }
-    }
-
-    private func mentionButton(title: String,
-                               subtitle: String?,
-                               avatarURL: String?,
-                               avatarName: String?,
-                               avatarImageName: String? = nil,
-                               hashID: String,
-                               action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 12) {
-                if let avatarImageName {
-                    NECommonIconView(
-                        imageName: avatarImageName,
-                        bundle: NEChatUIKitSwiftUIBundle.bundle,
-                        renderingMode: .original,
-                        size: CGSize(width: avatarSize, height: avatarSize),
-                        accessibilityLabel: title
-                    )
-                } else {
-                    NECommonAvatarView(
-                        imageURL: NECommonAvatarDisplayResolver.url(from: avatarURL),
-                        initials: NECommonAvatarDisplayResolver.initials(
-                            displayName: avatarName,
-                            fallbackID: hashID
-                        ),
-                        size: avatarSize,
-                        cornerRadius: token.styleMode == .fun ? 8 : avatarSize / 2,
-                        hashID: hashID
-                    )
-                }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(title)
-                        .font(token.titleFont)
-                        .foregroundColor(token.primaryText)
-                        .lineLimit(1)
-                    if let subtitle, !subtitle.isEmpty {
-                        Text(subtitle)
-                            .font(token.detailFont)
-                            .foregroundColor(token.detailText)
-                            .lineLimit(1)
-                    }
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 16)
-            .frame(height: 56)
-            .background(token.rowBackground)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func finish(_ result: ChatMentionSelectionResult?) {
-        onComplete(result)
-    }
-
-    private var avatarSize: CGFloat {
-        token.styleMode == .fun ? 40 : 42
-    }
-
-    private var commonToken: NECommonThemeToken {
-        token.styleMode == .fun ? .fun : .normal
-    }
+  func clear() {
+    content = nil
+  }
 }
 
-@MainActor
-private final class ExampleTeamMentionSelectionViewModel: ObservableObject {
-    enum Phase: Equatable {
-        case idle
-        case loading
-        case loaded
-        case failed(String)
-    }
 
-    @Published var phase: Phase = .idle
-    @Published var members: [NETeamSwiftUIMemberState] = []
-    @Published var toast: NECommonToast?
+/// 已选页：折叠屏列内用列覆盖整页呈现（与 Swift 的 overCurrentContext 列内呈现一致），不再全屏盖住窗口。
+private struct SelectedRowsPresenter<Page: View>: ViewModifier {
+    @Binding var isPresented: Bool
+    @ViewBuilder var page: () -> Page
+    @Environment(\.neAdaptiveColumnOverlayCenter) private var columnOverlayCenter
 
-    private let request: ChatMentionSelectionRequest
-    private var loadGeneration = UUID()
-
-    init(request: ChatMentionSelectionRequest) {
-        self.request = request
-    }
-
-    func load() {
-        guard let teamId = resolvedTeamId else {
-            phase = .failed(NEChatUIKitSwiftUIBundle.localized("operation_unavailable", value: "Operation unavailable"))
-            return
-        }
-
-        let generation = UUID()
-        loadGeneration = generation
-        phase = .loading
-        TeamRepo.shared.loadSwiftUIMemberList(
-            teamId: teamId,
-            teamType: .normal,
-            scope: .all,
-            fetchUserInfo: false
-        ) { [weak self] snapshot, error in
-            Task { @MainActor in
-                guard let self, self.loadGeneration == generation else {
-                    return
-                }
-                if let error {
-                    let message = DemoNetworkPresentation.message(for: error)
-                    self.phase = .failed(message)
-                    self.toast = NECommonToast(message: message)
-                    return
-                }
-                let teamMembers = snapshot?.members.filter { !$0.isCurrentUser } ?? []
-                let aiMembers = IMKitConfigCenter.shared.enableAIUser
-                    ? NEAIUserManager.shared.getAIChatUserList().compactMap { aiUser -> NETeamSwiftUIMemberState? in
-                        guard let accountId = aiUser.accountId?.trimmingCharacters(in: .whitespacesAndNewlines),
-                              !accountId.isEmpty else {
-                            return nil
-                        }
-                        let displayName = aiUser.name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-                            ? aiUser.name ?? accountId
-                            : accountId
-                        return NETeamSwiftUIMemberState(
-                            teamId: teamId,
-                            accountId: accountId,
-                            displayName: displayName,
-                            avatarURL: aiUser.avatar,
-                            avatarName: displayName,
-                            role: .unknown,
-                            teamNick: nil,
-                            joinTime: 0,
-                            isChatBanned: false,
-                            isCurrentUser: false
-                        )
-                    }
-                    : []
-                let aiAccountIds = Set(aiMembers.map(\.accountId))
-                let nonAIMembers = teamMembers.filter { !aiAccountIds.contains($0.accountId) }
-                TeamRepo.shared.swiftUITeamMemberDisplayInfos(
-                    teamId: teamId,
-                    accountIds: nonAIMembers.map(\.accountId),
-                    showAlias: true
-                ) { [weak self] infos, _ in
-                    Task { @MainActor in
-                        guard let self, self.loadGeneration == generation else { return }
-                        let infoByAccountId = Dictionary(
-                            infos.map { ($0.accountId, $0) },
-                            uniquingKeysWith: { first, _ in first }
-                        )
-                        let resolvedMembers = nonAIMembers.map { member -> NETeamSwiftUIMemberState in
-                            guard let info = infoByAccountId[member.accountId] else { return member }
-                            var next = member
-                            next.displayName = info.displayName
-                            next.avatarURL = info.avatarURL ?? next.avatarURL
-                            next.avatarName = info.avatarName ?? member.accountId
-                            return next
-                        }
-                        self.members = aiMembers + resolvedMembers
-                        self.phase = .loaded
-                    }
-                }
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if columnOverlayCenter != nil {
+            content.neAdaptiveColumnOverlay(
+                isPresented: $isPresented,
+                detent: .fill,
+                dimOpacity: 0,
+                dismissOnDimTap: false
+            ) {
+                page()
+            }
+        } else {
+            content.fullScreenCover(isPresented: $isPresented) {
+                page()
             }
         }
-    }
-
-    func consumeToast(_ toast: NECommonToast) {
-        if self.toast?.id == toast.id {
-            self.toast = nil
-        }
-    }
-
-    func mentionDisplayName(for member: NETeamSwiftUIMemberState) -> String {
-        if let aiName = NEAIUserManager.shared.getShowName(member.accountId)?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !aiName.isEmpty {
-            return aiName
-        }
-        if let teamNick = member.teamNick?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !teamNick.isEmpty {
-            return teamNick
-        }
-        if let userName = ChatRepo.cachedSwiftUIDisplayUser(accountId: member.accountId)?
-            .showName(false)?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !userName.isEmpty {
-            return userName
-        }
-        return member.accountId
-    }
-
-    private var resolvedTeamId: String? {
-        if let sessionId = request.context.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !sessionId.isEmpty {
-            return sessionId
-        }
-        return V2NIMConversationIdUtil.conversationTargetId(request.context.conversationId)
     }
 }

@@ -174,3 +174,8 @@
 "chat_camera_use_video" = "使用视频";
 "forward_no_friends" = "暂无好友";
 "forward_no_teams" = "暂无群聊";
+
+"poc_password_placeholder"="密码";
+"poc_clear_config_action"="清除私有化配置";
+"poc_clear_config_confirmation"="确定要清除私有化配置吗？";
+"poc_clear_config_success"="清除成功，请重新启动应用";

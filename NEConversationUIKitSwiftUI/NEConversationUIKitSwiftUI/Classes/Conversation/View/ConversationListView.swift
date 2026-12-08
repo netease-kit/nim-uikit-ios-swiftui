@@ -4,11 +4,14 @@
 
 import Foundation
 import NEChatUIKitSwiftUI
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import SwiftUI
 import UIKit
 
 public struct ConversationListView: View {
+  @Environment(\.conversationPresentationActions) private var presentationActions
+  @Environment(\.neAdaptiveViewport) private var adaptiveViewport
+  @Environment(\.neAdaptiveSectionID) private var adaptiveSectionID
   @StateObject private var viewModel: ConversationListViewModel
   @State private var searchText = ""
   @State private var isSearchPresented = false
@@ -23,6 +26,65 @@ public struct ConversationListView: View {
     self.token = token ?? viewModel.config.themeToken
   }
 
+  /// 折叠屏展开竖屏：顶部按钮落进系统侧边状态区，按 Swift 的做法改由侧栏承载。
+  @ObservedObject private var railActionCenter = NEAdaptiveRailHeaderActionCenter.shared
+  @ObservedObject private var railActionFrames = NEAdaptiveRailActionFrameCenter.shared
+
+  /// 侧栏动作真的挂上了才隐藏页内按钮；注册失败时保留页内按钮，避免“按钮消失”。
+  private var railHeaderActionsAttached: Bool {
+    usesRailHeaderActions && !railActionCenter.actions(forSection: adaptiveSectionID).isEmpty
+  }
+
+  private var usesRailHeaderActions: Bool {
+    adaptiveViewport?.migratesHeaderActionsToRail == true
+  }
+
+  /// 动作迁到 rail 后，添加菜单锚到按钮实际 frame；拿不到 frame 时回退旧偏移。
+  private var actionMenuTopPadding: CGFloat {
+    guard usesRailHeaderActions,
+          let frame = railActionFrames.frame(for: "conversation.add"),
+          frame.minY.isFinite, frame.maxY.isFinite else {
+      return viewModel.config.showTitleBar ? 44 : 8
+    }
+    return max(0, frame.maxY + 8)
+  }
+
+
+  private var railHeaderActionsKey: String {
+    let config = viewModel.config
+    return "\(usesRailHeaderActions)|\(token.styleMode)|\(config.showTitleBar)|\(config.showTitleBarSearchIcon)|\(config.showTitleBarRightIcon)"
+  }
+
+  private func syncRailHeaderActions() {
+    guard usesRailHeaderActions, viewModel.config.showTitleBar else {
+      NEAdaptiveRailHeaderActionCenter.shared.clear(owner: "conversationHeader")
+      return
+    }
+    var actions = [NEAdaptiveRailHeaderAction]()
+    if token.styleMode == .normal, viewModel.config.showTitleBarSearchIcon {
+      actions.append(NEAdaptiveRailHeaderAction(
+        id: "conversation.search",
+        title: NEConversationUIKitSwiftUIBundle.localized("search", value: "Search"),
+        systemImage: "magnifyingglass",
+        isRootPageAction: true
+      ) {
+        openSearch()
+      })
+    }
+    if viewModel.config.showTitleBarRightIcon {
+      actions.append(NEAdaptiveRailHeaderAction(
+        id: "conversation.add",
+        title: NEConversationUIKitSwiftUIBundle.localized("add_friend", value: "Add Contacts"),
+        systemImage: "plus",
+        isRootPageAction: true
+      ) {
+        viewModel.toggleActionMenu(presentationFallback: presentationActions?.openAction,
+                                   ownedOverride: presentationActions?.ownedActionOverride)
+      })
+    }
+    NEAdaptiveRailHeaderActionCenter.shared.set(actions, owner: "conversationHeader", sectionID: adaptiveSectionID)
+  }
+
   public var body: some View {
     ZStack(alignment: .topTrailing) {
       VStack(spacing: 0) {
@@ -35,18 +97,14 @@ public struct ConversationListView: View {
               openSearch()
             },
             onAdd: {
-              viewModel.toggleActionMenu()
-            }
+              viewModel.toggleActionMenu(presentationFallback: presentationActions?.openAction,
+                                         ownedOverride: presentationActions?.ownedActionOverride)
+            },
+            hidesNavigationActions: railHeaderActionsAttached
           )
         }
 
         bodyTopContent
-
-        ConversationAIUserStripView(
-          aiUsers: viewModel.state.aiUsers,
-          token: token,
-          onSelect: viewModel.selectAIUser
-        )
 
         content
       }
@@ -63,9 +121,11 @@ public struct ConversationListView: View {
           token: token,
           showScanQREntry: viewModel.config.showScanQREntry
         ) { action in
-          viewModel.performAction(action)
+          viewModel.performAction(action, presentationFallback: presentationActions?.openAction,
+                                  ownedOverride: presentationActions?.ownedActionOverride)
         }
-        .padding(.top, viewModel.config.showTitleBar ? 44 : 8)
+        // 头部动作迁移到侧栏后，菜单跟随侧栏按钮下移，避免落进系统侧边状态区。
+        .padding(.top, actionMenuTopPadding)
         .padding(.trailing, 10)
         .transition(.opacity.combined(with: .move(edge: .top)))
         .zIndex(2)
@@ -79,25 +139,48 @@ public struct ConversationListView: View {
         viewModel: ConversationSearchViewModel(),
         token: token,
         onSelect: { route in
-          isSearchPresented = false
-          // Match UIKit's pop-then-push order. Enqueuing the team chat in the
-          // same navigation transaction can otherwise leave its destination
-          // without a live host and render a blank page.
+          // 自适应宿主里保留搜索页：聊天在 detail 列打开，返回时仍看到搜索结果，
+          // 与 Swift 的「搜索留在本列、聊天进右列」一致。纯 legacy 仍先 pop，
+          // 避免同一导航事务里 chat 目的页没有活宿主时出现空白。
+          if presentationActions == nil {
+            isSearchPresented = false
+          }
           DispatchQueue.main.async {
             openChatRoute(route)
           }
         }
       )
+      .environment(\.conversationPresentationActions, nil)
+      .neAdaptivePageLifecycleScope(nil)
       .neCommonRequestsTabBarHidden()
     }
-    .onAppear {
+    .neAdaptivePageLifecycle(onAppear: {
       scrollRuntime.restoreCapturedPosition()
       viewModel.onAppear()
-    }
-    .onDisappear {
+      syncRailHeaderActions()
+    }, onDisappear: {
       scrollRuntime.capturePositionIfNeeded()
+      // 添加菜单是页内浮层；切分区/进聊天后不能把展开态带回来。
+      viewModel.dismissActionMenu()
       viewModel.onDisappear()
+      NEAdaptiveRailHeaderActionCenter.shared.clear(owner: "conversationHeader")
+    })
+    .onChange(of: railHeaderActionsKey) { _ in
+      syncRailHeaderActions()
     }
+    .onChange(of: adaptiveViewport?.revision) { _ in
+      // 旋转/分栏几何变化后重新同步侧栏动作，不能等下一次 tab 切换。
+      syncRailHeaderActions()
+    }
+    .onChange(of: usesRailHeaderActions) { _ in
+      // 旋转导致是否迁移翻转时立即同步；横屏回去要清掉侧栏动作，避免页内/侧栏重复。
+      syncRailHeaderActions()
+    }
+    .onAppear {
+      // 首次布局的 viewport 可能晚于 onAppear 就绪，下一轮 runloop 再兜一次。
+      DispatchQueue.main.async { syncRailHeaderActions() }
+    }
+
     .onChange(of: searchText) { text in
       viewModel.setSearchText(text)
     }
@@ -150,7 +233,7 @@ public struct ConversationListView: View {
     } label: {
       HStack(spacing: 8) {
         Image(token.styleMode == .fun ? "fun_search" : "nav_search",
-              bundle: NECommonUIKitSwiftUIBundle.bundle)
+              bundle: NEBaseUIKitSwiftUIBundle.bundle)
           .renderingMode(.original)
           .resizable()
           .scaledToFit()
@@ -202,14 +285,17 @@ public struct ConversationListView: View {
       .neCommonTheme(NEConversationCommonPresentation.commonTheme(for: token))
     case .loaded:
       if viewModel.state.shouldShowEmpty {
-        NECommonEmptyStateView(
-          state: NECommonEmptyState(
-            titleKey: "session_empty",
-            fallbackTitle: NEConversationUIKitSwiftUIBundle.localized("session_empty", value: "No Session"),
-            imageKind: .user
+        VStack(spacing: 0) {
+          conversationAIUserStrip
+          NECommonEmptyStateView(
+            state: NECommonEmptyState(
+              titleKey: "session_empty",
+              fallbackTitle: NEConversationUIKitSwiftUIBundle.localized("session_empty", value: "No Session"),
+              imageKind: .user
+            )
           )
-        )
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
         .neCommonTheme(NEConversationCommonPresentation.commonTheme(for: token))
       } else {
         list
@@ -221,27 +307,8 @@ public struct ConversationListView: View {
     let rows = viewModel.state.filteredRows
     return ScrollView {
       LazyVStack(spacing: 0) {
-        ForEach(rows) { row in
-          ConversationSwipeRow(
-            row: row,
-            token: token,
-            openRowID: $openSwipeRowID,
-            onSelect: {
-              scrollRuntime.capturePosition()
-              viewModel.select(row)
-            },
-            onDelete: {
-              viewModel.delete(row)
-            },
-            onToggleStickTop: {
-              viewModel.toggleStickTop(row)
-            }
-          )
-          .id(row.id)
-          .onAppear {
-            loadMoreIfNeeded(for: row)
-          }
-        }
+        conversationAIUserStrip
+        conversationRows(rows)
 
         if viewModel.state.isLoadingMore {
           NECommonInlineLoadingView(title: nil)
@@ -268,12 +335,56 @@ public struct ConversationListView: View {
     viewModel.loadMoreIfNeeded(currentRow: row)
   }
 
+  @ViewBuilder
+  private func conversationRows(_ rows: [ConversationRowState]) -> some View {
+    ForEach(rows) { row in
+      ConversationSwipeRow(
+        row: row,
+        token: token,
+        openRowID: $openSwipeRowID,
+        onSelect: {
+          scrollRuntime.capturePosition()
+          // 行点击由 UIKit 手势面接管，根视图的 simultaneousGesture 不一定触发；
+          // 这里显式清掉上一个会话遗留的列内覆盖页。
+          NEAdaptiveColumnOverlayCenter.current?.dismissAll()
+          viewModel.select(row, beginSelection: presentationActions?.beginSelection)
+        },
+        onDelete: {
+          viewModel.delete(row)
+        },
+        onToggleStickTop: {
+          viewModel.toggleStickTop(row)
+        }
+      )
+      .id(row.id)
+      .onAppear {
+        loadMoreIfNeeded(for: row)
+      }
+    }
+  }
+
+  @ViewBuilder
+  private var conversationAIUserStrip: some View {
+    ConversationAIUserStripView(
+      aiUsers: viewModel.state.aiUsers,
+      token: token,
+      onSelect: { aiUser in
+        viewModel.selectAIUser(aiUser, beginSelection: presentationActions?.beginSelection)
+      }
+    )
+  }
+
   private func listContentHeight(rowCount: Int) -> CGFloat {
     CGFloat(rowCount) * token.rowHeight +
+      (viewModel.state.aiUsers.isEmpty ? 0 : (token.styleMode == .fun ? 88 : 82)) +
       (viewModel.state.isLoadingMore ? 44 : 0) + 12
   }
 
   private func openChatRoute(_ route: ConversationRouteContext) {
+    if let presentationActions {
+      presentationActions.openChat(route)
+      return
+    }
     let context = ChatSessionContext(
       kind: route.isRobot ? .botSubSession : route.kind,
       conversationId: route.conversationId,
@@ -291,9 +402,18 @@ public struct ConversationListView: View {
   }
 
   private func openSearch() {
+    if let ownedSearchOverride = presentationActions?.ownedSearchOverride {
+      ownedSearchOverride()
+      return
+    }
     if ConversationSwiftUIConfigCenter.shared.current().searchHandler != nil {
       viewModel.openSearch()
+    } else if let presentationActions {
+      // 自适应宿主统一把搜索交给宿主 utility：折叠时全屏、展开时进右侧详情列，
+      // 折叠→展开过程中页面已经在 detail，不会留在左侧会话列（与通讯录搜索一致）。
+      presentationActions.openSearch()
     } else {
+      // 无自适应宿主的纯 SwiftUI 用法仍 push 到会话列表自己的导航栈。
       viewModel.clearSearch()
       searchText = ""
       isSearchPresented = true
@@ -391,28 +511,55 @@ private final class ConversationListScrollRuntimeState: NSObject, ObservableObje
       action: #selector(scrollViewPanGestureChanged(_:))
     )
     contentOffsetObservation = scrollView.observe(\.contentOffset, options: [.new]) { [weak self, weak scrollView] _, _ in
+      #if compiler(>=5.9)
       guard let scrollView else {
         return
       }
       MainActor.assumeIsolated {
         self?.scrollOffsetDidChange(scrollView)
       }
+      #else
+      Task { @MainActor [weak self, weak scrollView] in
+        guard let scrollView else {
+          return
+        }
+        self?.scrollOffsetDidChange(scrollView)
+      }
+      #endif
     }
     boundsObservation = scrollView.observe(\.bounds, options: [.new]) { [weak self, weak scrollView] _, _ in
+      #if compiler(>=5.9)
       guard let scrollView else {
         return
       }
       MainActor.assumeIsolated {
         self?.scrollBoundsDidChange(scrollView)
       }
+      #else
+      Task { @MainActor [weak self, weak scrollView] in
+        guard let scrollView else {
+          return
+        }
+        self?.scrollBoundsDidChange(scrollView)
+      }
+      #endif
     }
     contentSizeObservation = scrollView.observe(\.contentSize, options: [.new]) { [weak self, weak scrollView] _, _ in
+      #if compiler(>=5.9)
       guard let scrollView else {
         return
       }
       MainActor.assumeIsolated {
         self?.scrollContentSizeDidChange(scrollView)
       }
+      #else
+      Task { @MainActor [weak self, weak scrollView] in
+        guard let scrollView else {
+          return
+        }
+        self?.scrollContentSizeDidChange(scrollView)
+      }
+      #endif
     }
   }
 
@@ -788,7 +935,8 @@ private struct ConversationSwipeRow: View {
   }
 
   private var actionButtons: some View {
-    HStack(spacing: 0) {
+    // 对齐 UIKit 的系统侧滑按钮：圆角 + 间距 + 行内边距。
+    HStack(spacing: 6) {
       actionButton(
         title: stickTopTitle,
         background: token.topActionColor,
@@ -801,6 +949,8 @@ private struct ConversationSwipeRow: View {
         action: onDelete
       )
     }
+    .padding(.horizontal, 6)
+    .padding(.vertical, 4)
     .accessibilityHidden(!isOpen)
   }
 
@@ -816,8 +966,8 @@ private struct ConversationSwipeRow: View {
         .multilineTextAlignment(.center)
         .lineLimit(2)
         .minimumScaleFactor(0.8)
-        .frame(width: Self.actionWidth, height: token.rowHeight)
-        .background(background)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
     .buttonStyle(.plain)
   }

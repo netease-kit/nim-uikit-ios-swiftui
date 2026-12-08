@@ -1,8 +1,13 @@
 # podspec 配置文件，用于源码依赖时统一配置
 
 module YXConfig
+  # NEChatKit 数据层版本；SwiftUI UI 组件使用独立的 swiftui_uikit_version。
   def self.imuikit_version
-    "10.9.30-beta"
+    "10.9.78"
+  end
+
+  def self.swiftui_uikit_version
+    "10.9.30-beta2"
   end
 
   def self.deployment_target

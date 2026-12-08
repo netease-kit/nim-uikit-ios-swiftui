@@ -3,12 +3,13 @@
 // found in the LICENSE file.
 
 import NEChatKit
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import NIMSDK
 import SwiftUI
 
 public struct HistorySearchView: View {
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.neAdaptiveNavigationContext) private var adaptiveNavigationContext
   @StateObject private var viewModel: HistorySearchViewModel
   @State private var pushedRoute: HistorySearchRoute?
   @State private var filePreviewRoute: HistoryFilePreviewRoute?
@@ -88,13 +89,16 @@ public struct HistorySearchView: View {
     .fullScreenCover(item: $viewModel.mediaPreview) { preview in
       ChatMediaPreviewView(preview: preview, token: token, onSaveImage: onSaveMedia)
     }
-    .neCommonConfirmationDialog(
-      fileActionDialogState,
-      onAction: handleFileAction,
-      onDismiss: {
-        viewModel.dismissFileActionMenu()
+    .overlay {
+      if let dialog = fileActionDialogState, token.styleMode == .fun {
+        ChatActionSheetView(
+          actions: dialog.actions,
+          token: token,
+          onSelect: handleFileAction,
+          onCancel: { viewModel.dismissFileActionMenu() }
+        )
       }
-    )
+    }
     .onChange(of: viewModel.query) { query in
       if viewModel.scope == .keyword,
          query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -137,6 +141,28 @@ public struct HistorySearchView: View {
       ChatToastView(toast: toast, token: token)
     }
     .environment(\.neChatChildRouteBackAction, nil)
+    // Fun 皮肤的搜索页没有公共导航栏（只有搜索框 + 取消），无法发布
+    // NECommonNavigationBarView 的侧栏描述；在自适应外壳里补一个，让侧栏
+    // 返回先收起本页（回群设置），而不是掉到聊天根的返回、退成空白占位。
+    .modifier(HistorySearchAdaptiveDescriptorModifier(descriptor: adaptiveHistoryDescriptor))
+  }
+
+  /// 仅在没有页内导航栏（Fun 皮肤且非成员结果页）时接管侧栏返回；
+  /// 有导航栏的路径由 `NECommonNavigationBarView` 正常发布描述。
+  private var adaptiveHistoryDescriptor: NEAdaptiveNavigationDescriptor? {
+    guard !shouldShowNavigationBar, var context = adaptiveNavigationContext,
+          context.isEnabled, context.migratesControls else { return nil }
+    context.isPresented = true
+    return NEAdaptiveNavigationDescriptor(
+      ownerID: "history-search-\(ObjectIdentifier(viewModel).hashValue)",
+      context: context,
+      title: viewModel.activeTitle,
+      back: NEAdaptiveNavigationAction(
+        label: NECommonNavigationAction(id: "back", title: ""),
+        accessibilityLabel: NEBaseUIKitSwiftUIBundle.localized("common_back", fallback: "Back"),
+        perform: { performBack() }
+      )
+    )
   }
 
   private var content: some View {
@@ -776,13 +802,16 @@ private struct HistoryMediaResultView: View {
     .onChange(of: viewModel.filePreview) { preview in
       syncFilePreviewRoute(preview)
     }
-    .neCommonConfirmationDialog(
-      fileActionDialogState,
-      onAction: handleFileAction,
-      onDismiss: {
-        viewModel.dismissFileActionMenu()
+    .overlay {
+      if let dialog = fileActionDialogState, token.styleMode == .fun {
+        ChatActionSheetView(
+          actions: dialog.actions,
+          token: token,
+          onSelect: handleFileAction,
+          onCancel: { viewModel.dismissFileActionMenu() }
+        )
       }
-    )
+    }
     .neCommonTransientOverlay(
       viewModel.toast,
       placement: .top,
@@ -815,7 +844,7 @@ private struct HistoryMediaResultView: View {
                   viewModel.openMedia(row: row)
                 },
                 onLongPress: { row in
-                  viewModel.showFileActionMenu(row: row)
+                  presentFileActionMenu(for: row)
                 },
                 onLoadOlder: { row in
                   guard didUserScrollMediaGrid,
@@ -903,7 +932,7 @@ private struct HistoryMediaResultView: View {
             ) {
               viewModel.openFile(row: row)
             } onMore: {
-              viewModel.showFileActionMenu(row: row)
+              presentFileActionMenu(for: row)
             }
             .onAppear {
               viewModel.loadMoreIfNeeded(currentRow: row)
@@ -1071,6 +1100,40 @@ private struct HistoryMediaResultView: View {
       return true
     default:
       return false
+    }
+  }
+
+  private func presentFileActionMenu(for row: MessageRowState) {
+    if token.styleMode == .normal {
+      let actions = historyActionDialogActions(
+        for: row,
+        style: token.styleMode,
+        canForward: shouldShowForward(for:)
+      )
+      ChatSystemActionSheet.present(
+        actions: actions,
+        onSelect: { action in handleFileAction(action, for: row) },
+        onCancel: {}
+      )
+    } else {
+      viewModel.showFileActionMenu(row: row)
+    }
+  }
+
+  private func handleFileAction(_ action: NECommonDialogAction, for row: MessageRowState) {
+    guard let fileAction = HistoryFileAction(rawValue: action.id) else {
+      return
+    }
+    viewModel.dismissFileActionMenu()
+    switch fileAction {
+    case .locate:
+      locate(row)
+    case .forward:
+      forward(row)
+    case .collect:
+      viewModel.collect(row: row)
+    case .cancel:
+      break
     }
   }
 
@@ -1280,7 +1343,7 @@ private struct HistoryMediaGridCell: View {
 
   private var placeholder: some View {
     Image(NEChatCommonPresentation.mediaPlaceholderImageName(token: token),
-          bundle: NECommonUIKitSwiftUIBundle.bundle)
+          bundle: NEBaseUIKitSwiftUIBundle.bundle)
       .renderingMode(.original)
       .resizable()
       .scaledToFill()
@@ -1545,6 +1608,9 @@ private struct HistoryDatePickerView: View {
   @State private var showsMonthPicker = false
   @State private var didInitialScroll = false
   @State private var toast: ChatToastState?
+  @Environment(\.neAdaptiveColumnOverlayCenter) private var columnOverlayCenter
+  // 列内覆盖时，选择器的「完成」被投影到侧栏；命令对象让侧栏能回调当前实例。
+  @State private var monthPickerRailCommand = HistoryMonthPickerRailCommand()
 
   init(token: ChatThemeToken,
        initialDate: Date,
@@ -1562,46 +1628,11 @@ private struct HistoryDatePickerView: View {
 
   var body: some View {
     ZStack(alignment: .bottom) {
-      VStack(spacing: 0) {
-        NEChatCommonPresentation.navigationBar(
-          title: NEChatUIKitSwiftUIBundle.localized("search_message_by_date", value: "Date"),
-          token: token,
-          backAction: onBack,
-          trailingAction: NEChatCommonPresentation.textNavigationAction(
-            id: "complete",
-            title: NEChatUIKitSwiftUIBundle.localized("complete", value: "Done")
-          ),
-          onTrailingAction: {
-            guard let selectedDate else {
-              toast = ChatToastState(
-                message: NEChatUIKitSwiftUIBundle.localized("choose", value: "Please select"),
-                style: .info
-              )
-              return
-            }
-            NEChatSwiftUILogger.log(
-              "messageJump datePicker complete selectedTime=\(selectedDate.timeIntervalSince1970) selectedDay=\(Self.dateComponentsDescription(selectedDate))"
-            )
-            onComplete(selectedDate)
-          },
-          backgroundColor: .white,
-          showsSeparator: true
-        )
+      pageContent
 
-        quickButtons
-          .padding(.top, 12)
-
-        monthSelector
-          .padding(.top, 20)
-
-        weekdayHeader
-          .padding(.top, 10)
-
-        monthList
-          .padding(.top, 5)
-      }
-
-      if showsMonthPicker {
+      // 非自适应：保持原页面内覆盖；自适应下改为列内覆盖页（见下方 modifier），
+      // 遮罩与高度只作用于当前列，侧栏返回优先关闭本弹层。
+      if showsMonthPicker, columnOverlayCenter == nil {
         HistoryMonthYearPickerOverlay(
           currentDate: currentDisplayMonth,
           maxDate: Date(),
@@ -1609,16 +1640,28 @@ private struct HistoryDatePickerView: View {
           onCancel: {
             showsMonthPicker = false
           },
-          onConfirm: { date in
-            currentDisplayMonth = Calendar.current.startOfMonth(for: date)
-            scrollTargetMonth = currentDisplayMonth
-            selectedDate = nil
-            quickSelectType = .none
-            showsMonthPicker = false
-          }
+          onConfirm: applyMonthPicker
         )
         .transition(.opacity)
       }
+    }
+    .neAdaptiveColumnOverlay(
+      isPresented: adaptiveMonthPickerBinding,
+      detent: .bottom(maxHeight: 350),
+      dimOpacity: 0.5,
+      railAction: monthPickerRailAction
+    ) {
+      HistoryMonthYearPickerOverlay(
+        currentDate: currentDisplayMonth,
+        maxDate: Date(),
+        token: token,
+        showsHeaderControls: false,
+        railCommand: monthPickerRailCommand,
+        onCancel: {
+          showsMonthPicker = false
+        },
+        onConfirm: applyMonthPicker
+      )
     }
     .background(Color.white.ignoresSafeArea())
     .navigationBarBackButtonHidden(true)
@@ -1642,6 +1685,78 @@ private struct HistoryDatePickerView: View {
       }
       scrollTargetMonth = currentDisplayMonth
     }
+  }
+
+  private var pageContent: some View {
+    VStack(spacing: 0) {
+      NEChatCommonPresentation.navigationBar(
+        title: NEChatUIKitSwiftUIBundle.localized("search_message_by_date", value: "Date"),
+        token: token,
+        backAction: onBack,
+        trailingAction: NEChatCommonPresentation.textNavigationAction(
+          id: "complete",
+          title: NEChatUIKitSwiftUIBundle.localized("complete", value: "Done")
+        ),
+        onTrailingAction: {
+          guard let selectedDate else {
+            toast = ChatToastState(
+              message: NEChatUIKitSwiftUIBundle.localized("choose", value: "Please select"),
+              style: .info
+            )
+            return
+          }
+          NEChatSwiftUILogger.log(
+            "messageJump datePicker complete selectedTime=\(selectedDate.timeIntervalSince1970) selectedDay=\(Self.dateComponentsDescription(selectedDate))"
+          )
+          onComplete(selectedDate)
+        },
+        backgroundColor: .white,
+        showsSeparator: true
+      )
+
+      quickButtons
+        .padding(.top, 12)
+
+      monthSelector
+        .padding(.top, 20)
+
+      weekdayHeader
+        .padding(.top, 10)
+
+      monthList
+        .padding(.top, 5)
+    }
+  }
+
+  /// 仅自适应列内生效；legacy/非折叠仍由页面内的覆盖层承担。
+  private var adaptiveMonthPickerBinding: Binding<Bool> {
+    Binding(
+      get: { showsMonthPicker && columnOverlayCenter != nil },
+      set: { presented in
+        if !presented {
+          showsMonthPicker = false
+        }
+      }
+    )
+  }
+
+  /// Swift 侧栏把月份选择器的「完成」投影为右侧操作；这里用同一入口。
+  private var monthPickerRailAction: NEAdaptiveNavigationAction {
+    NEAdaptiveNavigationAction(
+      label: NECommonNavigationAction(
+        id: "complete",
+        title: NEChatUIKitSwiftUIBundle.localized("complete", value: "Done")
+      ),
+      perform: { monthPickerRailCommand.confirm?() }
+    )
+  }
+
+  private func applyMonthPicker(_ date: Date) {
+    currentDisplayMonth = Calendar.current.startOfMonth(for: date)
+    scrollTargetMonth = currentDisplayMonth
+    selectedDate = nil
+    quickSelectType = .none
+    showsMonthPicker = false
   }
 
   private var quickButtons: some View {
@@ -1834,7 +1949,7 @@ private struct HistoryDatePickerView: View {
 
   private static func monthYearText(_ date: Date) -> String {
     let formatter = DateFormatter()
-    formatter.dateFormat = NECommonUIKitSwiftUIBundle.localized("ym")
+    formatter.dateFormat = NEBaseUIKitSwiftUIBundle.localized("ym")
     return formatter.string(from: date)
   }
 
@@ -1991,24 +2106,38 @@ private struct HistoryDateCell: View {
   }
 }
 
+/// 侧栏「完成」到月份选择器实例的稳定入口。
+private final class HistoryMonthPickerRailCommand {
+  var confirm: (() -> Void)?
+  var cancel: (() -> Void)?
+}
+
 private struct HistoryMonthYearPickerOverlay: View {
   var currentDate: Date
   var maxDate: Date
   var token: ChatThemeToken
+  /// 自适应列内覆盖时由侧栏承接关闭/完成入口，页面内的两个按钮隐藏但保留布局。
+  var showsHeaderControls: Bool
+  var railCommand: HistoryMonthPickerRailCommand?
   var onCancel: () -> Void
   var onConfirm: (Date) -> Void
 
   @State private var selectedYear: Int
   @State private var selectedMonth: Int
+  @Environment(\.neAdaptiveColumnOverlayMaximumHeight) private var overlayMaximumHeight
 
   init(currentDate: Date,
        maxDate: Date,
        token: ChatThemeToken,
+       showsHeaderControls: Bool = true,
+       railCommand: HistoryMonthPickerRailCommand? = nil,
        onCancel: @escaping () -> Void,
        onConfirm: @escaping (Date) -> Void) {
     self.currentDate = currentDate
     self.maxDate = maxDate
     self.token = token
+    self.showsHeaderControls = showsHeaderControls
+    self.railCommand = railCommand
     self.onCancel = onCancel
     self.onConfirm = onConfirm
     _selectedYear = State(initialValue: Calendar.current.component(.year, from: currentDate))
@@ -2032,6 +2161,9 @@ private struct HistoryMonthYearPickerOverlay: View {
               .frame(width: 26, height: 26)
           }
           .buttonStyle(.plain)
+          .opacity(showsHeaderControls ? 1 : 0)
+          .allowsHitTesting(showsHeaderControls)
+          .accessibilityHidden(!showsHeaderControls)
 
           Spacer()
 
@@ -2051,6 +2183,9 @@ private struct HistoryMonthYearPickerOverlay: View {
               .frame(minWidth: 26, minHeight: 26)
           }
           .buttonStyle(.plain)
+          .opacity(showsHeaderControls ? 1 : 0)
+          .allowsHitTesting(showsHeaderControls)
+          .accessibilityHidden(!showsHeaderControls)
         }
         .padding(.horizontal, 16)
         .padding(.top, 16)
@@ -2063,7 +2198,8 @@ private struct HistoryMonthYearPickerOverlay: View {
         HStack(spacing: 0) {
           Picker("", selection: $selectedYear) {
             ForEach(years, id: \.self) { year in
-              Text("\(year)")
+              // 年份按原样显示，不能插入千位分隔符（Swift 参考为 2026）。
+              Text(verbatim: "\(year)")
                 .font(.system(size: 20, weight: .medium))
                 .tag(year)
             }
@@ -2087,10 +2223,23 @@ private struct HistoryMonthYearPickerOverlay: View {
         .padding(.top, 10)
         .padding(.bottom, 34)
       }
-      .frame(height: 350)
+      .frame(height: min(350, overlayMaximumHeight ?? 350))
       .background(Color.white)
       .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
+    .onAppear {
+      syncRailCommand()
+      NECommonModalLayer.shared.activate(dismiss: onCancel)
+    }
+    .onChange(of: selectedYear) { _ in syncRailCommand() }
+    .onChange(of: selectedMonth) { _ in syncRailCommand() }
+    .onDisappear { NECommonModalLayer.shared.deactivate() }
+  }
+
+  private func syncRailCommand() {
+    guard let railCommand else { return }
+    railCommand.confirm = { confirmSelection() }
+    railCommand.cancel = { onCancel() }
   }
 
   private var years: [Int] {
@@ -2127,6 +2276,11 @@ private struct HistoryMonthYearPickerOverlay: View {
 
 private struct HistoryMemberSelectionView: View {
   @StateObject private var viewModel: HistoryMemberSelectionViewModel
+  @State private var topVisibleMemberID: String?
+  @State private var memberOrderSnapshot = [String]()
+  @State private var searchStartVisibleMemberID: String?
+  @State private var appliedSearchKeyword = ""
+  @State private var isApplyingSearchChange = false
   var token: ChatThemeToken
   var onBack: () -> Void
   var onSelect: (HistoryMemberSelectionItem) -> Void
@@ -2172,7 +2326,7 @@ private struct HistoryMemberSelectionView: View {
       .padding(.horizontal, 16)
       .padding(.top, 10)
 
-      content
+      memberContent
     }
     .background((token.styleMode == .fun ? token.pageBackground : Color.white).ignoresSafeArea())
     .navigationBarBackButtonHidden(true)
@@ -2181,17 +2335,17 @@ private struct HistoryMemberSelectionView: View {
       viewModel.loadIfNeeded()
     }
     .overlay {
-      switch viewModel.phase {
-      case .loading:
-        NEChatCommonPresentation.loadingView(token: token)
-      case .empty:
-        NEChatCommonPresentation.emptyView(token: token)
-      case .failed(let error):
-        NEChatCommonPresentation.errorView(error, token: token) {
-          viewModel.load()
+      if viewModel.members.isEmpty {
+        switch viewModel.phase {
+        case .loading:
+          NEChatCommonPresentation.loadingView(token: token)
+        case .failed(let error):
+          NEChatCommonPresentation.errorView(error, token: token) {
+            viewModel.load()
+          }
+        default:
+          EmptyView()
         }
-      default:
-        EmptyView()
       }
     }
     .neCommonTransientOverlay(
@@ -2204,37 +2358,180 @@ private struct HistoryMemberSelectionView: View {
     }
   }
 
-  private var content: some View {
-    ScrollView {
-      LazyVStack(spacing: 0) {
-        ForEach(viewModel.visibleMembers) { member in
-          Button {
-            viewModel.toggle(member)
-          } label: {
-            HistoryMemberSelectionRow(
-              member: member,
-              token: token,
-              isSelected: viewModel.selectedAccountId == member.accountId
+  private var memberContent: some View {
+    ZStack(alignment: .top) {
+      ScrollViewReader { proxy in
+        ScrollView {
+          LazyVStack(spacing: 0) {
+            ForEach(viewModel.visibleMembers) { member in
+              Button {
+                viewModel.toggle(member)
+              } label: {
+                HistoryMemberSelectionRow(
+                  member: member,
+                  token: token,
+                  isSelected: viewModel.selectedAccountId == member.accountId,
+                  searchResult: viewModel.searchResult(for: member)
+                )
+              }
+              .buttonStyle(.plain)
+              .neChatVisibleMemberFrame(
+                accountId: member.accountId,
+                coordinateSpace: Self.memberScrollSpace
+              )
+
+              if member.id != viewModel.visibleMembers.last?.id {
+                NEChatCommonPresentation.separator(token: token, leadingInset: 68)
+                  .background(token.panelItemBackground)
+              }
+            }
+
+            memberLoadStatus
+          }
+          .padding(.top, 10)
+        }
+        .coordinateSpace(name: Self.memberScrollSpace)
+        .onPreferenceChange(NEChatVisibleMemberFramePreferenceKey.self) { frames in
+          updateTopVisibleMember(with: frames)
+        }
+        .onChange(of: viewModel.visibleMembers.map(\.accountId)) { accountIds in
+          if !isApplyingSearchChange {
+            restoreMemberAnchorIfNeeded(
+              previousAccountIds: memberOrderSnapshot,
+              currentAccountIds: accountIds,
+              visibleAccountIds: Set(viewModel.visibleMembers.map(\.accountId)),
+              proxy: proxy
             )
           }
-          .buttonStyle(.plain)
-
-          if member.id != viewModel.visibleMembers.last?.id {
-            NEChatCommonPresentation.separator(token: token, leadingInset: 68)
-              .background(token.panelItemBackground)
+          memberOrderSnapshot = accountIds
+        }
+        .onChange(of: viewModel.query) { query in
+          let normalizedKeyword = query.trimmingCharacters(in: .whitespacesAndNewlines)
+          guard normalizedKeyword != appliedSearchKeyword else { return }
+          let wasSearching = !appliedSearchKeyword.isEmpty
+          let isSearching = !normalizedKeyword.isEmpty
+          isApplyingSearchChange = true
+          if !wasSearching, isSearching {
+            searchStartVisibleMemberID = topVisibleMemberID ?? viewModel.visibleMembers.first?.accountId
+          }
+          let targetID: String?
+          if wasSearching, !isSearching {
+            targetID = searchStartVisibleMemberID
+            searchStartVisibleMemberID = nil
+          } else {
+            targetID = viewModel.visibleMembers.first?.accountId
+          }
+          appliedSearchKeyword = normalizedKeyword
+          DispatchQueue.main.async {
+            if let targetID {
+              var transaction = Transaction()
+              transaction.disablesAnimations = true
+              withTransaction(transaction) {
+                proxy.scrollTo(targetID, anchor: .top)
+              }
+            }
+            isApplyingSearchChange = false
           }
         }
+        .onAppear {
+          if memberOrderSnapshot.isEmpty {
+            memberOrderSnapshot = viewModel.visibleMembers.map(\.accountId)
+          }
+          appliedSearchKeyword = viewModel.query.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        .transaction { transaction in
+          transaction.animation = nil
+        }
+        .scrollDismissesKeyboard(.immediately)
       }
-      .padding(.top, 10)
+
+      if viewModel.visibleMembers.isEmpty,
+         !viewModel.isLoadingMembers,
+         viewModel.memberLoadErrorMessage == nil {
+        if viewModel.isSearching {
+          NEChatCommonPresentation.inlineEmptyView(
+            title: NEChatUIKitSwiftUIBundle.localized(
+              "user_search_empty",
+              value: "No matching members"
+            ),
+            token: token,
+            imageKind: .user
+          )
+        } else if viewModel.phase == .empty {
+          NEChatCommonPresentation.emptyView(token: token)
+        }
+      }
     }
-    .scrollDismissesKeyboard(.immediately)
   }
+
+  @ViewBuilder
+  private var memberLoadStatus: some View {
+    if viewModel.isLoadingMembers, !viewModel.members.isEmpty {
+      HStack {
+        Spacer()
+        ProgressView()
+          .tint(token.accentColor)
+        Spacer()
+      }
+      .frame(minHeight: 44)
+      .background(token.panelItemBackground)
+    } else if let message = viewModel.memberLoadErrorMessage,
+              !viewModel.members.isEmpty {
+      Button {
+        viewModel.load()
+      } label: {
+        HStack(spacing: 8) {
+          Image(systemName: "arrow.clockwise")
+          Text(message)
+            .lineLimit(2)
+        }
+        .font(.system(size: 14))
+        .foregroundColor(token.accentColor)
+        .frame(maxWidth: .infinity, minHeight: 44)
+      }
+      .buttonStyle(.plain)
+      .background(token.panelItemBackground)
+    }
+  }
+
+  private func updateTopVisibleMember(with frames: [NEChatVisibleMemberFrame]) {
+    topVisibleMemberID = frames
+      .filter { $0.frame.maxY > 0 }
+      .min { $0.frame.minY < $1.frame.minY }?
+      .accountId
+  }
+
+  private func restoreMemberAnchorIfNeeded(previousAccountIds: [String],
+                                           currentAccountIds: [String],
+                                           visibleAccountIds: Set<String>,
+                                           proxy: ScrollViewProxy) {
+    guard let anchor = topVisibleMemberID,
+          visibleAccountIds.contains(anchor),
+          let previousIndex = previousAccountIds.firstIndex(of: anchor),
+          let currentIndex = currentAccountIds.firstIndex(of: anchor) else {
+      return
+    }
+    guard previousIndex != currentIndex else {
+      return
+    }
+    DispatchQueue.main.async {
+      guard !isApplyingSearchChange else { return }
+      var transaction = Transaction()
+      transaction.disablesAnimations = true
+      withTransaction(transaction) {
+        proxy.scrollTo(anchor, anchor: .top)
+      }
+    }
+  }
+
+  private static let memberScrollSpace = "historyMemberSelection"
 }
 
 private struct HistoryMemberSelectionRow: View {
   var member: HistoryMemberSelectionItem
   var token: ChatThemeToken
   var isSelected: Bool
+  var searchResult: NETeamMemberSearchResult?
 
   var body: some View {
     HStack(spacing: 12) {
@@ -2253,10 +2550,22 @@ private struct HistoryMemberSelectionRow: View {
         cornerRadius: token.styleMode == .fun ? 4 : 16,
         hashID: member.accountId
       )
-      Text(member.displayName)
-        .font(.system(size: 16))
-        .foregroundColor(token.incomingTextColor)
-        .lineLimit(1)
+      VStack(alignment: .leading, spacing: 1) {
+        NETextSearchHighlightView(
+          text: searchResult?.primaryDisplayText ?? member.displayName,
+          matchRange: searchResult?.primaryDisplayMatchRange,
+          font: .system(size: 16),
+          baseColor: token.incomingTextColor
+        )
+        if let secondary = searchResult?.secondaryDisplayText {
+          NETextSearchHighlightView(
+            text: secondary,
+            matchRange: searchResult?.secondaryDisplayMatchRange,
+            font: .system(size: 13),
+            baseColor: token.secondaryTextColor
+          )
+        }
+      }
       Spacer()
     }
     .frame(height: token.styleMode == .fun ? 64 : 52)
@@ -2264,6 +2573,7 @@ private struct HistoryMemberSelectionRow: View {
     .padding(.trailing, 16)
     .background(token.panelItemBackground)
   }
+
 }
 
 @MainActor
@@ -2273,6 +2583,8 @@ private final class HistoryMemberSelectionViewModel: ObservableObject {
   @Published var selectedAccountId: String?
   @Published var toast: ChatToastState?
   @Published private(set) var members: [HistoryMemberSelectionItem] = []
+  @Published private(set) var isLoadingMembers = false
+  @Published private(set) var memberLoadErrorMessage: String?
 
   var selectedMember: HistoryMemberSelectionItem? {
     guard let selectedAccountId else {
@@ -2286,19 +2598,33 @@ private final class HistoryMemberSelectionViewModel: ObservableObject {
     return selectedAccountId == nil ? title : "\(title)(1)"
   }
 
+  var isSearching: Bool {
+    !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
+
   var visibleMembers: [HistoryMemberSelectionItem] {
     let keyword = query.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !keyword.isEmpty else {
       return members
     }
-    return members.filter { member in
-      member.displayName.localizedCaseInsensitiveContains(keyword)
-    }
+    return members.filter { searchResult(for: $0) != nil }
+  }
+
+  func searchResult(for member: HistoryMemberSelectionItem) -> NETeamMemberSearchResult? {
+    NETeamMemberSearchMatcher.result(
+      keyword: query,
+      teamNick: member.teamNick,
+      friendAlias: member.friendAlias,
+      userNickname: member.userNickname,
+      accountId: member.accountId
+    )
   }
 
   private let teamId: String
   private let teamType: V2NIMTeamType
   private let teamRepo: TeamRepo
+  private var loadGeneration = UUID()
+  private static let profileBatchSize = 150
 
   init(teamId: String,
        teamType: V2NIMTeamType,
@@ -2316,9 +2642,12 @@ private final class HistoryMemberSelectionViewModel: ObservableObject {
   }
 
   func load() {
-    phase = .loading
-    selectedAccountId = nil
-    loadMembers(nextToken: "", loaded: [])
+    let generation = UUID()
+    loadGeneration = generation
+    isLoadingMembers = true
+    memberLoadErrorMessage = nil
+    phase = members.isEmpty ? .loading : .loaded
+    loadMembers(nextToken: "", loaded: [], generation: generation)
   }
 
   func toggle(_ member: HistoryMemberSelectionItem) {
@@ -2343,7 +2672,9 @@ private final class HistoryMemberSelectionViewModel: ObservableObject {
     self.toast = nil
   }
 
-  private func loadMembers(nextToken: String, loaded: [V2NIMTeamMember]) {
+  private func loadMembers(nextToken: String,
+                           loaded: [V2NIMTeamMember],
+                           generation: UUID) {
     let option = V2NIMTeamMemberQueryOption()
     option.limit = 100
     option.direction = .QUERY_DIRECTION_ASC
@@ -2353,87 +2684,145 @@ private final class HistoryMemberSelectionViewModel: ObservableObject {
 
     teamRepo.getTeamMemberList(teamId, teamType, option) { [weak self] result, error in
       Task { @MainActor in
-        guard let self else {
+        guard let self, self.loadGeneration == generation else {
           return
         }
         if let error {
-          self.phase = .failed(
-            NEChatErrorMessageMapper.errorState(
-              for: error,
-              fallbackKey: "chat_history_member_failed",
-              fallbackValue: "Member loading failed"
-            )
-          )
+          self.handleLoadFailure(error)
           return
         }
         let nextLoaded = loaded + (result?.memberList ?? [])
         guard result?.finished == false,
               let next = result?.nextToken,
               !next.isEmpty else {
-          self.enrich(nextLoaded)
+          self.enrich(nextLoaded, generation: generation)
           return
         }
-        self.loadMembers(nextToken: next, loaded: nextLoaded)
+        self.loadMembers(nextToken: next, loaded: nextLoaded, generation: generation)
       }
     }
   }
 
-  private func enrich(_ loadedMembers: [V2NIMTeamMember]) {
-    let accountIds = loadedMembers.map(\.accountId)
-    guard !accountIds.isEmpty else {
+  private func enrich(_ loadedMembers: [V2NIMTeamMember], generation: UUID) {
+    let sourceMembers = uniqueInTeamMembers(loadedMembers)
+    guard !sourceMembers.isEmpty else {
       members = []
+      isLoadingMembers = false
+      memberLoadErrorMessage = nil
       phase = .empty
       return
     }
 
-    teamRepo.swiftUITeamMemberDisplayInfos(teamId: teamId, teamType: teamType, accountIds: accountIds) { [weak self] infos, _ in
+    let existing = Dictionary(
+      members.map { ($0.accountId, $0) },
+      uniquingKeysWith: { first, _ in first }
+    )
+    enrichProfileBatches(
+      Array(sourceMembers.chunked(size: Self.profileBatchSize)),
+      sourceMembers: sourceMembers,
+      resolved: existing,
+      generation: generation
+    )
+  }
+
+  private func enrichProfileBatches(_ batches: [[V2NIMTeamMember]],
+                                    sourceMembers: [V2NIMTeamMember],
+                                    resolved: [String: HistoryMemberSelectionItem],
+                                    generation: UUID) {
+    guard loadGeneration == generation else {
+      return
+    }
+    guard let batch = batches.first else {
+      isLoadingMembers = false
+      memberLoadErrorMessage = nil
+      phase = members.isEmpty ? .empty : .loaded
+      return
+    }
+
+    teamRepo.swiftUITeamMemberDisplayInfos(
+      teamId: teamId,
+      teamType: teamType,
+      members: batch
+    ) { [weak self] infos, error in
       Task { @MainActor in
-        guard let self else {
+        guard let self, self.loadGeneration == generation else {
           return
         }
-        let infoMap = Dictionary(uniqueKeysWithValues: infos.map { ($0.accountId, $0) })
-        self.members = loadedMembers
-          .filter(\.inTeam)
-          .sorted(by: Self.memberOrder)
-          .map { member in
-            let info = infoMap[member.accountId]
-            return HistoryMemberSelectionItem(
-              accountId: member.accountId,
-              displayName: info?.displayName ?? member.teamNick ?? member.accountId,
-              avatarName: info?.avatarName,
-              avatarURL: info?.avatarURL,
-              teamNick: member.teamNick
-            )
-          }
-        self.phase = self.members.isEmpty ? .empty : .loaded
+        if let error {
+          self.handleLoadFailure(error)
+          return
+        }
+
+        let infoMap = Dictionary(
+          infos.map { ($0.accountId, $0) },
+          uniquingKeysWith: { first, _ in first }
+        )
+        var nextResolved = resolved
+        for member in batch {
+          let info = infoMap[member.accountId]
+          let fallbackName = member.teamNick?.trimmingCharacters(in: .whitespacesAndNewlines)
+          let displayName = info?.displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            ? info?.displayName ?? member.accountId
+            : (fallbackName?.isEmpty == false ? fallbackName ?? member.accountId : member.accountId)
+          nextResolved[member.accountId] = HistoryMemberSelectionItem(
+            accountId: member.accountId,
+            displayName: displayName,
+            avatarName: info?.avatarName ?? displayName,
+            avatarURL: info?.avatarURL,
+            teamNick: member.teamNick,
+            friendAlias: info?.friendAlias,
+            userNickname: info?.userNickname
+          )
+        }
+        self.members = sourceMembers.compactMap { nextResolved[$0.accountId] }
+        self.phase = .loaded
+        self.enrichProfileBatches(
+          Array(batches.dropFirst()),
+          sourceMembers: sourceMembers,
+          resolved: nextResolved,
+          generation: generation
+        )
       }
     }
   }
 
-  private static func memberOrder(_ left: V2NIMTeamMember,
-                                  _ right: V2NIMTeamMember) -> Bool {
-    let leftPriority = memberRolePriority(left)
-    let rightPriority = memberRolePriority(right)
-    if leftPriority != rightPriority {
-      return leftPriority < rightPriority
+  private func uniqueInTeamMembers(_ loadedMembers: [V2NIMTeamMember]) -> [V2NIMTeamMember] {
+    var seen = Set<String>()
+    return loadedMembers.filter { member in
+      guard member.inTeam,
+            member.teamId == teamId,
+            !member.accountId.isEmpty,
+            seen.insert(member.accountId).inserted else {
+        return false
+      }
+      return true
     }
-    if left.joinTime != right.joinTime {
-      return left.joinTime < right.joinTime
-    }
-    return left.accountId.localizedCompare(right.accountId) == .orderedAscending
   }
 
-  private static func memberRolePriority(_ member: V2NIMTeamMember) -> Int {
-    if NEAIUserManager.shared.isAIUser(member.accountId) {
-      return 0
+  private func handleLoadFailure(_ error: NSError) {
+    let errorState = NEChatErrorMessageMapper.errorState(
+      for: error,
+      fallbackKey: "chat_history_member_failed",
+      fallbackValue: "Member loading failed"
+    )
+    isLoadingMembers = false
+    memberLoadErrorMessage = errorState.message
+    toast = ChatToastState(message: errorState.message, style: .error)
+    if members.isEmpty {
+      phase = .failed(errorState)
+    } else {
+      phase = .loaded
     }
-    switch member.memberRole {
-    case .TEAM_MEMBER_ROLE_OWNER:
-      return 1
-    case .TEAM_MEMBER_ROLE_MANAGER:
-      return 2
-    default:
-      return 3
+  }
+}
+
+private extension Array {
+  func chunked(size: Int) -> [[Element]] {
+    guard size > 0 else {
+      return [self]
+    }
+    return stride(from: 0, to: count, by: size).map { start in
+      Array(self[start ..< Swift.min(start + size, count)])
     }
   }
 }
@@ -2445,6 +2834,8 @@ private struct HistoryMemberSelectionItem: Identifiable, Equatable {
   var avatarName: String?
   var avatarURL: String?
   var teamNick: String?
+  var friendAlias: String?
+  var userNickname: String?
 }
 
 private struct HistoryResultRowView: View {
@@ -2593,5 +2984,22 @@ private extension Calendar {
   func startOfMonth(for date: Date) -> Date {
     let components = dateComponents([.year, .month], from: date)
     return self.date(from: components) ?? startOfDay(for: date)
+  }
+}
+
+
+/// `neAdaptiveNavigationDescriptor(nil)` would publish an empty preference and
+/// erase the descriptor already emitted by the page's `NECommonNavigationBarView`.
+/// Only attach the explicit descriptor when the headerless path needs it.
+private struct HistorySearchAdaptiveDescriptorModifier: ViewModifier {
+  let descriptor: NEAdaptiveNavigationDescriptor?
+
+  @ViewBuilder
+  func body(content: Content) -> some View {
+    if let descriptor {
+      content.neAdaptiveNavigationDescriptor(descriptor)
+    } else {
+      content
+    }
   }
 }

@@ -5,7 +5,7 @@
 import Combine
 import SwiftUI
 import NEChatKit
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import NIMSDK
 
 private struct NEChatChildRouteBackActionKey: EnvironmentKey {
@@ -23,49 +23,173 @@ public struct ChatView: View {
   private static let applicationWillResignActiveNotification = Notification.Name("UIApplicationWillResignActiveNotification")
   private static let applicationDidEnterBackgroundNotification = Notification.Name("UIApplicationDidEnterBackgroundNotification")
   private static let applicationDidBecomeActiveNotification = Notification.Name("UIApplicationDidBecomeActiveNotification")
+  /// 键盘出现/换帧后等布局稳定再测一次输入区底边，避免按动画中间的 frame 计算。
+  private func scheduleKeyboardAdjustment() {
+    guard usesAdaptiveContainer else { return }
+    keyboardAdjustmentGeneration &+= 1
+    let generation = keyboardAdjustmentGeneration
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+      guard generation == keyboardAdjustmentGeneration,
+            let keyboardTop = keyboardTopInWindow,
+            inputOverlayBottomInWindow > 0 else { return }
+      // 当前测量值已包含上一次的 offset，加回去得到未抬升的底边，避免
+      // 键盘换帧后把上一次的抬升当成 0 再叠一次/退回去。
+      let unadjustedBottom = inputOverlayBottomInWindow + keyboardAdjustment
+      keyboardAdjustment = max(0, unadjustedBottom - keyboardTop)
+    }
+  }
+
+  private static func keyboardTop(from notification: Notification) -> CGFloat? {
+    guard let frame = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else {
+      return nil
+    }
+    return frame.minY
+  }
+
   private static let keyboardWillShowNotification = Notification.Name("UIKeyboardWillShowNotification")
   private static let keyboardWillHideNotification = Notification.Name("UIKeyboardWillHideNotification")
   private static let keyboardDidHideNotification = Notification.Name("UIKeyboardDidHideNotification")
   private static let keyboardAnimationDurationUserInfoKey = "UIKeyboardAnimationDurationUserInfoKey"
 
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.neAdaptiveNavigationContext) private var navigationContext
+  @Environment(\.neAdaptivePageSourceActions) private var sourceActions
+  @Environment(\.neChatOwnedPresentationActions) private var ownedActions
+  @Environment(\.neCommonWindowOverlayPresentationID) private var windowOverlayPresentationID
+  @Environment(\.neAdaptiveColumnOverlayCenter) private var columnOverlayCenter
+  @Environment(\.neAdaptiveColumnOverlayMaximumHeight) private var columnOverlayMaximumHeight
+  @Environment(\.neAdaptiveUsesContainer) private var usesAdaptiveContainer
+  @Environment(\.neChatChildRouteBackAction) private var chatRouteBackAction
   @Environment(\.scenePhase) private var scenePhase
   @StateObject private var viewModel: ChatSessionViewModel
   @State private var isSecurityWarningDismissed = false
-  @State private var pushedRoute: NEChatSwiftUIRoute?
+  @State private var pushedRoute: PushedRoutePresentation?
   @State private var presentedMediaPreview: ChatMediaPreviewState?
-  @State private var isInputTranslationLanguagePickerPresented = false
   @State private var inputOverlayHeight: CGFloat = Self.normalInputOverlayReservedHeight
   @State private var routePresentationGeneration = 0
-  @State private var routeAwaitingKeyboardDismissalGeneration: Int?
+  @State private var routeAwaitingKeyboardDismissal: AwaitingKeyboardRoutePresentation?
   @State private var isInputFocused = false
   @State private var isKeyboardVisible = false
+  /// 键盘顶边的窗口坐标；外壳把页面钉在原始高度后，SwiftUI 的键盘安全区
+  /// 只按系统给的高度收缩，可能仍差一条预测栏，需要显式补这部分。
+  @State private var keyboardTopInWindow: CGFloat?
+  /// 自适应外壳里系统键盘避让比真实键盘顶边少一条预测栏，测出输入区
+  /// 底边与键盘顶边的差值后整体上移，保证富文本面板的发送行可见。
+  @State private var keyboardAdjustment: CGFloat = 0
+  @State private var inputOverlayBottomInWindow: CGFloat = 0
+  @State private var keyboardAdjustmentGeneration = 0
   @State private var isTimelineReady = false
   @State private var isApplicationActive: Bool
   @State private var wasTimelinePresentationActive = false
   @State private var timelineVisibilityMeasurementGeneration = 0
   @State private var handledTeamLifecycleExitIds = Set<String>()
+  @State private var isBotSubSessionActionSheetPresented = false
+  @State private var isBotSubSessionRenamePresented = false
+  @State private var isBotSubSessionDeletePresented = false
+  @State private var botSubSessionRenameText = ""
+  @State private var botDialogActivationID = UUID()
+  @State private var isBotSubSessionOperationInFlight = false
+  @State private var shouldPresentBotSubSessionActionSheetAfterKeyboardDismissal = false
+  @State private var didHandleBotSubSessionRemoval = false
   private let token: ChatThemeToken
   private let browserDestination: ((URL, String) -> AnyView)?
   private let onReplaceChatRoute: ((NEChatSwiftUIRoute) -> Void)?
+  private let onBotSubSessionRemoved: (() -> Void)?
   private let onTeamLifecycleExit: ((String) -> Void)?
+  private let presentationOwner: ChatPresentationOwner?
+  private let shellPresented: Bool
+  private let isInteractive: Bool
+  private let presentationCommands: ChatPresentationCommandChannel?
 
   @MainActor
   public init(viewModel: ChatSessionViewModel,
               token: ChatThemeToken? = nil,
               browserDestination: ((URL, String) -> AnyView)? = nil,
               onReplaceChatRoute: ((NEChatSwiftUIRoute) -> Void)? = nil,
-              onTeamLifecycleExit: ((String) -> Void)? = nil) {
+              onBotSubSessionRemoved: (() -> Void)? = nil,
+              onTeamLifecycleExit: ((String) -> Void)? = nil,
+              presentationOwner: ChatPresentationOwner? = nil,
+              shellPresented: Bool = true,
+              isInteractive: Bool = true) {
+    self.init(viewModel: viewModel, token: token, browserDestination: browserDestination,
+              onReplaceChatRoute: onReplaceChatRoute,
+              onBotSubSessionRemoved: onBotSubSessionRemoved,
+              onTeamLifecycleExit: onTeamLifecycleExit,
+              presentationOwner: presentationOwner, shellPresented: shellPresented,
+              isInteractive: isInteractive, presentationCommands: nil)
+  }
+
+  @MainActor
+  public init(viewModel: ChatSessionViewModel,
+              token: ChatThemeToken? = nil,
+              browserDestination: ((URL, String) -> AnyView)? = nil,
+              onReplaceChatRoute: ((NEChatSwiftUIRoute) -> Void)? = nil,
+              onBotSubSessionRemoved: (() -> Void)? = nil,
+              onTeamLifecycleExit: ((String) -> Void)? = nil,
+              presentationOwner: ChatPresentationOwner? = nil,
+              shellPresented: Bool = true,
+              isInteractive: Bool = true,
+              presentationCommands: ChatPresentationCommandChannel?) {
     _viewModel = StateObject(wrappedValue: viewModel)
     _isApplicationActive = State(initialValue: viewModel.config.isApplicationActiveProvider())
     self.token = token ?? viewModel.config.themeToken
     self.browserDestination = browserDestination
     self.onReplaceChatRoute = onReplaceChatRoute
+    self.onBotSubSessionRemoved = onBotSubSessionRemoved
     self.onTeamLifecycleExit = onTeamLifecycleExit
+    self.presentationOwner = presentationOwner
+    self.shellPresented = shellPresented
+    self.isInteractive = isInteractive
+    self.presentationCommands = presentationCommands
   }
 
+  @ViewBuilder
   public var body: some View {
-    chatPresentationContent
+    if let presentationOwner, let presentationCommands {
+      let readStatus = makePresentationViewStatusReader(owner: presentationOwner)
+      ChatPresentationCommandConsumer(
+        owner: presentationOwner, channel: presentationCommands,
+        readStatus: readStatus, statusChangeToken: readStatus(),
+        nativeStatusInvalidations: viewModel.presentationViewStatusInvalidations,
+        execute: executePresentationCommand
+      ) { chatPresentationContent }
+    } else {
+      chatPresentationContent
+    }
+  }
+
+  @MainActor
+  private func makePresentationViewStatusReader(owner: ChatPresentationOwner)
+    -> @MainActor () -> ChatPresentationViewStatus? {
+    let vm = viewModel
+    let mounted = $isTimelineReady
+    let awaiting = $routeAwaitingKeyboardDismissal
+    let pushed = $pushedRoute
+    let media = $presentedMediaPreview
+    let botActions = $isBotSubSessionActionSheetPresented
+    let botRename = $isBotSubSessionRenamePresented
+    let botDelete = $isBotSubSessionDeletePresented
+    let botOperation = $isBotSubSessionOperationInFlight
+    let awaitingBotActions = $shouldPresentBotSubSessionActionSheetAfterKeyboardDismissal
+    return { [weak vm, mounted, awaiting, pushed, media,
+              botActions, botRename, botDelete, botOperation, awaitingBotActions] in
+      guard let vm, vm.presentationOwner == owner, !vm.isPresentationEnded else { return nil }
+      let state = vm.state
+      return ChatPresentationViewStatus(
+        owner: owner, contentMounted: mounted.wrappedValue,
+        hasPendingLocalRoute: state.route.currentRoute != nil || awaiting.wrappedValue != nil,
+        hasPushedRoute: pushed.wrappedValue != nil,
+        hasMediaCover: media.wrappedValue != nil,
+        hasLocalDialogOrSheet: state.pendingConfirmation != nil ||
+          state.teamLifecycleAlert?.requiresUserConfirmation == true ||
+          botActions.wrappedValue ||
+          botRename.wrappedValue || botDelete.wrappedValue,
+        hasNativeBoundary: vm.hasActiveNativeBoundaryPresentation,
+        hasBlockingInteraction: state.operationMenu != nil ||
+          state.forwardSheet != nil || state.input.recording.isActive ||
+          botOperation.wrappedValue || awaitingBotActions.wrappedValue
+      )
+    }
   }
 
   private var chatRootContent: some View {
@@ -98,7 +222,11 @@ public struct ChatView: View {
 
   private var chatChromeContent: some View {
     chatRootContent
+      .allowsHitTesting(isManagedInteractionAllowed)
       .ignoresSafeArea(.container, edges: .bottom)
+      .onPreferenceChange(ChatInputOverlayBottomPreferenceKey.self) { bottom in
+        inputOverlayBottomInWindow = bottom
+      }
       .onPreferenceChange(ChatInputOverlayHeightPreferenceKey.self) { height in
         DispatchQueue.main.async {
           guard height > 0, abs(inputOverlayHeight - height) > 0.5 else {
@@ -121,18 +249,59 @@ public struct ChatView: View {
       .onAppear {
         isTimelineReady = true
         isApplicationActive = viewModel.config.isApplicationActiveProvider()
-        viewModel.onAppear()
+        if let presentationOwner {
+          // First mount initializes host facts before native-return work. On a
+          // cover return, previously received host fields retain precedence.
+          viewModel.presentationDidMount(
+            owner: presentationOwner,
+            initialVisibility: ChatPresentationVisibility(
+              shellVisible: shellPresented, contentVisible: isLocalTimelineContentVisible,
+              isInteractive: isInteractive
+            )
+          )
+          if isCurrentPresentation { presentationCommands?.ownerDidMount(presentationOwner) }
+        } else {
+          viewModel.onAppear()
+        }
         updatePageVisibility()
       }
       .onDisappear {
+        withdrawOwnedBotDialogRequests()
         isTimelineReady = false
         wasTimelinePresentationActive = false
-        viewModel.onDisappear()
+        if let presentationOwner {
+          viewModel.presentationDidUnmount(owner: presentationOwner)
+        } else {
+          viewModel.onDisappear()
+        }
       }
-      .onChange(of: pushedRoute) { _ in
+      .onChange(of: shellPresented) { newValue in
+        if !newValue { withdrawOwnedBotDialogRequests() }
+        if let presentationOwner {
+          viewModel.presentationVisibilityDidChange(.shell(newValue), owner: presentationOwner)
+        }
         updatePageVisibility()
       }
-      .onChange(of: presentedMediaPreview?.id) { _ in
+      .onChange(of: isInteractive) { newValue in
+        if !newValue { withdrawOwnedBotDialogRequests() }
+        if let presentationOwner {
+          viewModel.presentationVisibilityDidChange(.interactivity(newValue), owner: presentationOwner)
+        }
+        updatePageVisibility()
+      }
+      .onChange(of: viewModel.isPresentationEnded) { ended in
+        guard presentationOwner != nil, ended else { return }
+        if presentationCommands?.owner == presentationOwner {
+          presentationCommands?.invalidate()
+        }
+        revokeOwnedPresentation()
+      }
+      .onChange(of: pushedRoute) { route in
+        if route != nil { withdrawOwnedBotDialogRequests() }
+        updatePageVisibility()
+      }
+      .onChange(of: presentedMediaPreview?.uiID) { previewID in
+        if previewID != nil { withdrawOwnedBotDialogRequests() }
         updatePageVisibility()
       }
       .onChange(of: viewModel.state.clientRuntime.shouldShowNetworkWarning) { isVisible in
@@ -154,7 +323,7 @@ public struct ChatView: View {
         }
       }
       .onChange(of: viewModel.state.teamLifecycleAlert) { alert in
-        guard alert?.requiresUserConfirmation == false else {
+        guard isCurrentPresentation, alert?.requiresUserConfirmation == false else {
           return
         }
         let teamId = alert?.teamId
@@ -168,7 +337,7 @@ public struct ChatView: View {
   private var chatPresentationContent: some View {
     chatChromeContent
       .neCommonTransientOverlay(
-        viewModel.state.toast,
+        viewModel.state.toast?.presentationTarget == nil ? viewModel.state.toast : nil,
         placement: .top,
         topPadding: 52,
         onDismiss: { viewModel.consumeToast($0) }
@@ -176,19 +345,38 @@ public struct ChatView: View {
         ChatToastView(toast: toast, token: token)
       }
       .neCommonConfirmationDialog(
-        pendingConfirmationDialogState,
+        viewModel.presentationOwner == nil ? pendingConfirmationDialogState : nil,
         onAction: handlePendingConfirmationDialogAction,
         onDismiss: {
+          guard viewModel.presentationOwner == nil else { return }
           viewModel.dismissPendingAction()
         }
       )
+      .background {
+        if let owner = viewModel.presentationOwner,
+           presentationOwner == nil || presentationOwner == owner {
+          ChatOwnedPendingConfirmationView.forViewModel(viewModel, owner: owner)
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .id(owner.occurrenceID)
+        }
+      }
       .neCommonConfirmationDialog(
         teamLifecycleDialogState,
         onAction: handleTeamLifecycleDialogAction,
         onDismiss: {}
       )
+      .overlay {
+        botSubSessionDialogOverlay
+      }
+      .background { ownedBotSubSessionWindowOverlay }
+      .overlay { if usesOwnedBotWindow { ownedBotSourceToastOverlay } }
       .modifier(ChatCompatibleNavigationDestinationModifier(item: pushedRouteItemBinding) { route in
-        routeDestination(route)
+        routeDestination(route.route, receiptSource: route.receiptSource,
+                         settingLifetime: route.settingLifetime)
+          .neAdaptiveNavigationPage(childNavigationContext)
+          .neAdaptivePageLifecycleScope(nil)
+          .id(route.id)
           .environment(\.neChatChildRouteBackAction, childRouteBackAction(for: route))
           .onAppear {
             // Match UIKit viewWillDisappear even when a custom destination keeps
@@ -197,41 +385,52 @@ public struct ChatView: View {
           }
       }
       )
-      .fullScreenCover(item: presentedMediaPreviewBinding) { preview in
+      .fullScreenCover(item: presentedMediaPreviewBinding) { item in
         ChatMediaPreviewView(
-          preview: preview,
+          preview: item.preview,
           token: token,
           onSaveImage: viewModel.config.mediaImageSaveHandler
         )
         .ignoresSafeArea()
       }
-      .sheet(isPresented: $isInputTranslationLanguagePickerPresented) {
-        if let inputTranslation = viewModel.state.inputTranslation {
-          ChatInputTranslationLanguagePickerSheet(
-            state: inputTranslation,
-            token: token,
-            onSelect: { language in
-              viewModel.selectInputTranslationLanguage(language)
-              isInputTranslationLanguagePickerPresented = false
-            },
-            onCancel: {
-              isInputTranslationLanguagePickerPresented = false
-            }
-          )
-          .presentationDetents([.height(404)])
-          .presentationDragIndicator(.hidden)
-          .modifier(ChatTranslationPickerPresentationModifier())
-        }
-      }
-      .onChange(of: viewModel.state.route.currentRoute?.id) { _ in
+      .onChange(of: currentRoutePresentation?.id) { _ in
         syncRoutePresentation()
+      }
+      .onChange(of: viewModel.state.topic?.isRemoved) { isRemoved in
+        guard isCurrentPresentation, isRemoved == true, !didHandleBotSubSessionRemoval else {
+          return
+        }
+        didHandleBotSubSessionRemoval = true
+        botDialogActivationID = UUID()
+        isBotSubSessionActionSheetPresented = false
+        isBotSubSessionRenamePresented = false
+        isBotSubSessionDeletePresented = false
+        shouldPresentBotSubSessionActionSheetAfterKeyboardDismissal = false
+        if let chatRouteBackAction {
+          chatRouteBackAction()
+        } else {
+          dismiss()
+        }
+        DispatchQueue.main.async {
+          guard isCurrentPresentation else { return }
+          onBotSubSessionRemoved?()
+        }
       }
       .onReceive(NotificationCenter.default.publisher(for: Self.keyboardWillShowNotification)) { notification in
         isKeyboardVisible = true
+        keyboardTopInWindow = Self.keyboardTop(from: notification)
+        scheduleKeyboardAdjustment()
         syncTimelineForKeyboardAppearance(notification)
+      }
+      .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { notification in
+        keyboardTopInWindow = Self.keyboardTop(from: notification)
+        scheduleKeyboardAdjustment()
       }
       .onReceive(NotificationCenter.default.publisher(for: Self.keyboardWillHideNotification)) { _ in
         isKeyboardVisible = false
+        keyboardTopInWindow = nil
+        keyboardAdjustmentGeneration &+= 1
+        keyboardAdjustment = 0
       }
       .onReceive(NotificationCenter.default.publisher(for: Self.applicationWillResignActiveNotification)) { _ in
         applicationDidBecomeInactive()
@@ -247,6 +446,7 @@ public struct ChatView: View {
         isKeyboardVisible = false
         resumeRoutePresentationAfterKeyboardDismissal()
         viewModel.inputAreaDidContract()
+        presentPendingBotSubSessionActionSheetIfNeeded()
       }
       .onChange(of: viewModel.timelineScrollTarget?.id) { targetId in
         let target = viewModel.timelineScrollTarget
@@ -273,13 +473,33 @@ public struct ChatView: View {
     NECommonNavigationBarView(
       title: "",
       backAction: {
-        dismiss()
+        // 键盘/输入态是聊天页内部的临时状态：先收起键盘，不要直接退出聊天
+        // 落到空白占位。Swift 的聊天页在退出前会结束编辑；这里把顺序显式化。
+        if usesAdaptiveContainer, isKeyboardVisible || isInputFocused {
+          viewModel.dismissInputKeyboard()
+          isInputFocused = false
+          return
+        }
+        if let chatRouteBackAction {
+          chatRouteBackAction()
+        } else {
+          dismiss()
+        }
       },
       trailingAction: titleBarRightAction,
       onTrailingAction: viewModel.state.multiSelect != nil
         ? { viewModel.clearSelection() }
         : (viewModel.config.shouldShowTitleBarRightAction
-          ? { viewModel.performTitleBarRightAction() }
+          ? {
+            if viewModel.isBotSubSession {
+              guard viewModel.canManageCurrentBotSubSession else {
+                return
+              }
+              presentBotSubSessionActionSheet()
+            } else {
+              viewModel.performTitleBarRightAction()
+            }
+          }
           : nil),
       backgroundColor: token.navigationBackground,
       separatorColor: token.dividerColor,
@@ -334,6 +554,10 @@ public struct ChatView: View {
     guard viewModel.config.shouldShowTitleBarRightAction else {
       return nil
     }
+    if viewModel.isBotSubSession,
+       !viewModel.canManageCurrentBotSubSession {
+      return nil
+    }
 
     if let imageName = viewModel.config.titleBarRightImageName {
       return NECommonNavigationAction(
@@ -379,18 +603,21 @@ public struct ChatView: View {
     case .empty:
       VStack(spacing: 0) {
         chatStatusBanners
-        Color.clear
-          .frame(maxWidth: .infinity, maxHeight: .infinity)
+        if viewModel.shouldShowBotSubSessionGuide {
+          BotSubSessionChatGuideView(title: viewModel.botSubSessionGuideTitle, token: token)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+          Color.clear
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
       }
     case .loading:
       NEChatCommonPresentation.loadingView(token: token)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-    case .failed(let error):
-      NEChatCommonPresentation.errorView(error, token: token) {
-        viewModel.retryInitialLoad()
-      }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    default:
+    case .failed(_), .refreshing, .loadingMore, .loaded, .idle:
+      // A failed history request must never replace the chat surface with an
+      // error page. Keep the current timeline visible and let the view model
+      // retry/recover through its normal lifecycle and toast handling.
       ZStack(alignment: .bottomTrailing) {
         VStack(spacing: 0) {
           chatStatusBanners
@@ -442,13 +669,11 @@ public struct ChatView: View {
                 defaultCustomMessageLayout(for: row)
               },
               canLoadOlder: { viewModel.canLoadOlderMessages },
-              onLoadOlder: { viewModel.loadOlderMessages(visibleAnchorId: $0) },
               onLoadNewer: { viewModel.loadNewerMessages() },
-              onVisibleAnchorChange: { viewModel.updateVisibleTimelineAnchor($0) },
-              onVisibleRowsChange: { viewModel.updateVisibleTimelineRows($0) },
               onLatestRowVisibilityChange: { viewModel.updateLatestTimelineRowVisibility($0) },
               onBottomVisibilityChange: { viewModel.updateTimelineBottomVisibility($0) },
               onScrollInteraction: {
+                viewModel.timelineUserDidInteract()
                 viewModel.timelineInteractionWillDismissInput()
                 viewModel.dismissInputKeyboard()
                 viewModel.dismissOperations()
@@ -459,7 +684,7 @@ public struct ChatView: View {
                   requestFreshVisibleTimelineMeasurement()
                 }
               },
-              onSelect: { viewModel.toggleSelection(for: $0.id) },
+              onSelect: { viewModel.toggleSelection(presentationID: $0.uiID) },
               onAvatarTap: { viewModel.handleAvatarTap($0) },
               onAvatarLongPress: { viewModel.handleAvatarLongPress($0) },
               onTap: { row in
@@ -468,7 +693,7 @@ public struct ChatView: View {
                 }
               },
               onAIStreamAction: { action, row in
-                viewModel.performAIStreamAction(action, messageId: row.id)
+                viewModel.performAIStreamAction(action, presentationID: row.uiID)
               },
               onReedit: { row in
                 viewModel.reeditMessage(row)
@@ -500,16 +725,18 @@ public struct ChatView: View {
                 viewModel.showOperations(for: row)
               }
             } onTextSelectionChange: { row, selectedText, isFullSelection in
-              viewModel.updateTextSelection(
-                selectedText,
-                isFullSelection: isFullSelection,
-                for: row.id
-              )
-            } onOperationSelect: { operation, messageId in
-              viewModel.performOperation(operation, messageId: messageId)
-            } onOperationDismiss: {
-              viewModel.dismissOperations()
-            }
+                viewModel.updateTextSelection(
+                  selectedText,
+                  isFullSelection: isFullSelection,
+                  forPresentationID: row.uiID
+                )
+              } onOperationDismiss: {
+                guard isCurrentPresentation, isTimelineActive else { return }
+                viewModel.dismissOperations()
+              }
+          .timelinePresentationEvents(handleTimelinePresentationEvent)
+          .dismissOperationsOnAdaptiveWidthChange(
+            presentationOwner != nil && isCurrentPresentation && navigationContext?.isEnabled == true)
           .id(viewModel.state.timelinePresentationGeneration)
         }
 
@@ -525,69 +752,24 @@ public struct ChatView: View {
           .padding(.trailing, indicator.count > 0 ? -16 : 16)
           .padding(.bottom, newMessageIndicatorBottomPadding)
         }
+
       }
+    @unknown default:
+      Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
     }
   }
 
-  private var pendingConfirmationTitle: String {
-    guard let pending = viewModel.state.pendingConfirmation else {
-      return ""
+  private func handleTimelinePresentationEvent(_ event: ChatTimelinePresentationEvent) {
+    switch event {
+    case let .loadOlder(anchorID): viewModel.loadOlderPresentationMessages(visibleAnchorId: anchorID)
+    case let .visibleAnchor(id): viewModel.updateVisiblePresentationAnchor(id)
+    case let .visibleRows(ids): viewModel.updateVisiblePresentationRows(ids)
+    case let .operation(operation, id): viewModel.performOperation(operation, presentationID: id)
     }
-
-    switch pending {
-    case .deleteMessage:
-      return NEChatUIKitSwiftUIBundle.localized("message_delete_confirm", value: "Whether to delete this message")
-    case .revokeMessage:
-      return NEChatUIKitSwiftUIBundle.localized("message_revoke_confirm", value: "Whether to recall this message")
-    case let .deleteSelected(messageIds):
-      return String(format: NEChatUIKitSwiftUIBundle.localized("chat_confirm_delete_selected_format", value: "Delete %d selected messages?"), messageIds.count)
-    case .forwardSelected:
-      return NEChatUIKitSwiftUIBundle.localized("exception_description", value: "Exception details")
-    }
-  }
-
-  private var pendingConfirmationMessage: String? {
-    guard case .forwardSelected = viewModel.state.pendingConfirmation else {
-      return nil
-    }
-    return NEChatUIKitSwiftUIBundle.localized(
-      "exist_invalid",
-      value: "Some messages can't be forwarded. Remove them before retry?"
-    )
   }
 
   private var pendingConfirmationDialogState: NECommonDialogState? {
-    let hasPendingConfirmation = viewModel.state.pendingConfirmation != nil
-    guard hasPendingConfirmation,
-          let pending = viewModel.state.pendingConfirmation else {
-      return nil
-    }
-    let confirmRole: NECommonDialogActionRole
-    switch pending {
-    case .deleteMessage, .deleteSelected, .revokeMessage:
-      confirmRole = .normal
-    case .forwardSelected:
-      confirmRole = .normal
-    }
-
-    return NECommonDialogState(
-      id: "chatPendingConfirmation:\(viewModel.state.pendingConfirmation?.id ?? "")",
-      title: pendingConfirmationTitle,
-      message: pendingConfirmationMessage,
-      presentationStyle: .alert,
-      actions: [
-        NECommonDialogAction(
-          id: "cancel",
-          title: NEChatUIKitSwiftUIBundle.localized("cancel", value: "Cancel"),
-          role: .cancel
-        ),
-        NECommonDialogAction(
-          id: "confirm",
-          title: NEChatUIKitSwiftUIBundle.localized("sure", value: "OK"),
-          role: confirmRole
-        ),
-      ]
-    )
+    viewModel.state.pendingConfirmation.map(ChatPendingConfirmationDialog.make(for:))
   }
 
   private var teamLifecycleDialogState: NECommonDialogState? {
@@ -633,6 +815,394 @@ public struct ChatView: View {
     confirmTeamLifecycleAndDismiss()
   }
 
+  @ViewBuilder
+  private var botSubSessionDialogOverlay: some View {
+    if isBotSubSessionActionSheetPresented,
+       viewModel.canManageCurrentBotSubSession {
+      if usesOwnedBotWindow {
+        ownedBotSubSessionActionSheet.ignoresSafeArea()
+      } else {
+      BotSubSessionChatActionSheet(
+        title: viewModel.title,
+        token: token,
+        onCancel: {
+          isBotSubSessionActionSheetPresented = false
+        },
+        onRename: {
+          viewModel.dismissInputForOperationMenu()
+          resignCurrentFirstResponder()
+          botSubSessionRenameText = viewModel.title
+          isBotSubSessionActionSheetPresented = false
+          isBotSubSessionRenamePresented = true
+        },
+        onDelete: {
+          isBotSubSessionActionSheetPresented = false
+          isBotSubSessionDeletePresented = true
+        }
+      )
+      .ignoresSafeArea()
+      }
+    } else if !usesOwnedBotWindow, isBotSubSessionRenamePresented,
+              viewModel.canManageCurrentBotSubSession {
+      BotSubSessionChatRenameDialog(
+        name: $botSubSessionRenameText,
+        isSaving: isBotSubSessionOperationInFlight,
+        token: token,
+        onCancel: {
+          isBotSubSessionRenamePresented = false
+        },
+        onSave: saveBotSubSessionName
+      )
+      .ignoresSafeArea()
+    } else if !usesOwnedBotWindow, isBotSubSessionDeletePresented,
+              viewModel.canManageCurrentBotSubSession {
+      BotSubSessionChatDeleteDialog(
+        title: NEChatUIKitSwiftUIBundle.localized("bot_sub_session_delete_title", value: "Topic deletion"),
+        message: String(
+          format: NEChatUIKitSwiftUIBundle.localized("bot_sub_session_delete_topic", value: "Delete topic \"%@\"?"),
+          viewModel.title
+        ),
+        isDeleting: isBotSubSessionOperationInFlight,
+        token: token,
+        onCancel: {
+          isBotSubSessionDeletePresented = false
+        },
+        onDelete: deleteBotSubSession
+      )
+      .ignoresSafeArea()
+    }
+  }
+
+  private func deleteBotSubSession() {
+    Self.executeBotSubSessionDelete(viewModel: viewModel,
+      operation: $isBotSubSessionOperationInFlight, presented: $isBotSubSessionDeletePresented)
+  }
+
+  private func presentBotSubSessionActionSheet() {
+    if usesOwnedBotWindow {
+      guard let vm = makeOwnedBotDialogReader()() else { return }
+      consumeOwnedBotToastForCurrentActivation()
+      let activation = UUID()
+      botDialogActivationID = activation
+      botSubSessionRenameText = vm.title
+      vm.dismissInputForOperationMenu()
+      isInputFocused = false
+      guard isKeyboardVisible else {
+        let readCurrent = makeOwnedBotDialogReader(activation: activation)
+        let presented = $isBotSubSessionActionSheetPresented
+        DispatchQueue.main.async {
+          guard readCurrent() != nil else { return }
+          presented.wrappedValue = true
+        }
+        return
+      }
+      shouldPresentBotSubSessionActionSheetAfterKeyboardDismissal = true
+      return
+    }
+    botSubSessionRenameText = viewModel.title
+    viewModel.dismissInputForOperationMenu()
+    guard isKeyboardVisible else {
+      DispatchQueue.main.async {
+        guard viewModel.canManageCurrentBotSubSession else {
+          return
+        }
+        isBotSubSessionActionSheetPresented = true
+      }
+      return
+    }
+    shouldPresentBotSubSessionActionSheetAfterKeyboardDismissal = true
+  }
+
+  private func presentPendingBotSubSessionActionSheetIfNeeded() {
+    guard shouldPresentBotSubSessionActionSheetAfterKeyboardDismissal else {
+      return
+    }
+    shouldPresentBotSubSessionActionSheetAfterKeyboardDismissal = false
+    if usesOwnedBotWindow {
+      guard makeOwnedBotDialogReader(activation: botDialogActivationID)() != nil else { return }
+      isBotSubSessionActionSheetPresented = true
+      return
+    }
+    guard viewModel.canManageCurrentBotSubSession else {
+      return
+    }
+    isBotSubSessionActionSheetPresented = true
+  }
+
+  private func saveBotSubSessionName() {
+    Self.executeBotSubSessionRename(viewModel: viewModel, name: $botSubSessionRenameText,
+      operation: $isBotSubSessionOperationInFlight, presented: $isBotSubSessionRenamePresented)
+  }
+
+  // MARK: Current-window bot dialog projection
+
+  private func consumeOwnedBotToastForCurrentActivation() {
+    guard let value = viewModel.state.toast,
+          value.presentationTarget?.origin.continuationEpoch == botDialogActivationID,
+          value.presentationTarget?.origin.sourceOccurrenceID == presentationOwner?.occurrenceID else { return }
+    viewModel.consumeToast(value)
+  }
+
+  private func withdrawOwnedBotDialogRequests() {
+    guard usesOwnedBotWindow else { return }
+    consumeOwnedBotToastForCurrentActivation()
+    botDialogActivationID = UUID()
+    shouldPresentBotSubSessionActionSheetAfterKeyboardDismissal = false
+    isBotSubSessionActionSheetPresented = false
+    isBotSubSessionRenamePresented = false
+    isBotSubSessionDeletePresented = false
+  }
+
+  private var usesOwnedBotWindow: Bool {
+    presentationOwner != nil || viewModel.presentationOwner != nil
+  }
+
+  private enum BotDialogKind { case actions, rename, delete }
+
+  /// Original bindings and VM remain authority for both render/result and action reads.
+  /// Inactive only rejects new actions; it does not revoke the original modal/result.
+  @MainActor
+  private func makeOwnedBotDialogReader(activation: UUID? = nil,
+      kind: BotDialogKind? = nil, requiresActiveAction: Bool = true)
+    -> @MainActor () -> ChatSessionViewModel? {
+    let vm = viewModel, owner = presentationOwner, contextID = viewModel.context.id
+    let currentDetail = ownedActions?.isCurrentDetailPage
+    let actualActivation = $botDialogActivationID
+    let mounted = $isTimelineReady, active = $isApplicationActive
+    let pushed = $pushedRoute, media = $presentedMediaPreview
+    let awaiting = $routeAwaitingKeyboardDismissal
+    let actions = $isBotSubSessionActionSheetPresented
+    let rename = $isBotSubSessionRenamePresented, delete = $isBotSubSessionDeletePresented
+    return { [weak vm, actualActivation, mounted, active, pushed, media, awaiting,
+              actions, rename, delete] in
+      guard let vm, let owner, vm.presentationOwner == owner, !vm.isPresentationEnded,
+            vm.context.id == contextID, currentDetail?() == true, mounted.wrappedValue,
+            pushed.wrappedValue == nil, media.wrappedValue == nil,
+            awaiting.wrappedValue == nil, vm.state.route.currentRoute == nil,
+            let visibility = vm.presentationVisibility(owner: owner), visibility.shellVisible,
+            vm.canManageCurrentBotSubSession else { return nil }
+      if requiresActiveAction {
+        guard active.wrappedValue, visibility.contentVisible, visibility.isInteractive else { return nil }
+      }
+      if let activation, actualActivation.wrappedValue != activation { return nil }
+      switch kind {
+      case .actions?: guard actions.wrappedValue else { return nil }
+      case .rename?: guard rename.wrappedValue else { return nil }
+      case .delete?: guard delete.wrappedValue else { return nil }
+      case nil: break
+      }
+      return vm
+    }
+  }
+
+  private var ownedBotSubSessionActionSheet: some View {
+    let activation = botDialogActivationID
+    let readCurrent = makeOwnedBotDialogReader(activation: activation, kind: .actions)
+    let actualActivation = $botDialogActivationID
+    let actions = $isBotSubSessionActionSheetPresented
+    let rename = $isBotSubSessionRenamePresented, delete = $isBotSubSessionDeletePresented
+    let name = $botSubSessionRenameText, input = $isInputFocused
+    return BotSubSessionChatActionSheet(title: viewModel.title, token: token,
+      onCancel: {
+        guard let vm = readCurrent() else { return }
+        Self.consumeOwnedBotToast(vm, activation: activation)
+        actions.wrappedValue = false
+        actualActivation.wrappedValue = UUID()
+      }, onRename: {
+        guard let vm = readCurrent() else { return }
+        Self.consumeOwnedBotToast(vm, activation: activation)
+        vm.dismissInputForOperationMenu()
+        input.wrappedValue = false
+        name.wrappedValue = vm.title
+        actions.wrappedValue = false
+        actualActivation.wrappedValue = UUID()
+        rename.wrappedValue = true
+      }, onDelete: {
+        guard let vm = readCurrent() else { return }
+        Self.consumeOwnedBotToast(vm, activation: activation)
+        actions.wrappedValue = false
+        actualActivation.wrappedValue = UUID()
+        delete.wrappedValue = true
+      })
+  }
+
+  @ViewBuilder
+  private var ownedBotSubSessionWindowOverlay: some View {
+    if usesOwnedBotWindow, let owner = presentationOwner,
+       let presentationID = windowOverlayPresentationID,
+       presentationID == owner.occurrenceID,
+       makeOwnedBotDialogReader(requiresActiveAction: false)() != nil {
+      let activation = botDialogActivationID
+      let origin = ChatToastOrigin(dialogOccurrenceID: activation,
+        sourceOccurrenceID: owner.occurrenceID, continuationEpoch: activation)
+      let actualActivation = $botDialogActivationID
+      let originalName = $botSubSessionRenameText
+      let rename = $isBotSubSessionRenamePresented, delete = $isBotSubSessionDeletePresented
+      let operation = $isBotSubSessionOperationInFlight
+      let weakVM = viewModel, theme = token
+      if isBotSubSessionRenamePresented {
+        let readAction = makeOwnedBotDialogReader(activation: activation, kind: .rename)
+        let readResult = makeOwnedBotDialogReader(activation: activation, kind: .rename, requiresActiveAction: false)
+        let ui = BotSubSessionWindowRequestUI(toastTarget: .window(origin), isCurrentSource: { readResult() != nil })
+        let name = Binding<String>(get: { originalName.wrappedValue }, set: { value in
+          guard readAction() != nil, value.count <= 20 else { return }
+          originalName.wrappedValue = value
+        })
+        let toast = viewModel.state.toast.flatMap { $0.presentationTarget?.origin == origin ? $0 : nil }
+        Color.clear.allowsHitTesting(false)
+          .neCommonWindowOverlay(identity: .init(presentationID: presentationID,
+            pageID: owner.occurrenceID, activationID: activation, kind: "bot.rename"),
+            withdraw: { [weak weakVM] in
+              guard let vm = weakVM, vm.presentationOwner == owner,
+                    actualActivation.wrappedValue == activation, rename.wrappedValue else { return }
+              Self.consumeOwnedBotToast(vm, activation: activation)
+              rename.wrappedValue = false
+              actualActivation.wrappedValue = UUID()
+            }) { size in
+              BotSubSessionWindowRenameDialog(name: name, origin: origin, toast: toast,
+                token: theme, windowSize: size,
+                onCancel: {
+                  guard let vm = readAction() else { return }
+                  Self.consumeOwnedBotToast(vm, activation: activation)
+                  rename.wrappedValue = false
+                  actualActivation.wrappedValue = UUID()
+                }, onSave: {
+                  guard let vm = readAction() else { return }
+                  Self.executeBotSubSessionRename(viewModel: vm, name: originalName,
+                    operation: operation, presented: rename, windowUI: ui,
+                    didDismissWindow: {
+                      if actualActivation.wrappedValue == activation { actualActivation.wrappedValue = UUID() }
+                    })
+                }, onDismissToast: { [weak weakVM] value in
+                  guard value.presentationTarget?.origin == origin else { return }
+                  weakVM?.consumeToast(value)
+                })
+            }
+      } else if isBotSubSessionDeletePresented {
+        let readAction = makeOwnedBotDialogReader(activation: activation, kind: .delete)
+        // Bool becomes false on commit; the original activation is the continuation.
+        let readResult = makeOwnedBotDialogReader(activation: activation, requiresActiveAction: false)
+        let ui = BotSubSessionWindowRequestUI(
+          toastTarget: .sourceCenter(origin, endsRenameFocus: false), isCurrentSource: { readResult() != nil })
+        let message = String(format: NEChatUIKitSwiftUIBundle.localized("bot_sub_session_delete_topic", value: "Delete topic \"%@\"?"), viewModel.title)
+        Color.clear.allowsHitTesting(false)
+          .neCommonWindowOverlay(identity: .init(presentationID: presentationID,
+            pageID: owner.occurrenceID, activationID: activation, kind: "bot.delete"),
+            withdraw: { [weak weakVM] in
+              guard let vm = weakVM, vm.presentationOwner == owner,
+                    actualActivation.wrappedValue == activation, delete.wrappedValue else { return }
+              Self.consumeOwnedBotToast(vm, activation: activation)
+              delete.wrappedValue = false
+              actualActivation.wrappedValue = UUID()
+            }) { size in
+              BotSubSessionWindowDeleteDialog(
+                title: NEChatUIKitSwiftUIBundle.localized("bot_sub_session_delete_title", value: "Topic deletion"),
+                message: message, token: theme, windowSize: size,
+                onCancel: {
+                  guard let vm = readAction() else { return }
+                  Self.consumeOwnedBotToast(vm, activation: activation)
+                  delete.wrappedValue = false
+                  actualActivation.wrappedValue = UUID()
+                }, onDelete: {
+                  guard let vm = readAction() else { return }
+                  Self.executeBotSubSessionDelete(viewModel: vm, operation: operation,
+                    presented: delete, windowUI: ui, withdrawWindow: { [weak weakVM] in
+                      guard let vm = weakVM, actualActivation.wrappedValue == activation,
+                            delete.wrappedValue else { return }
+                      Self.consumeOwnedBotToast(vm, activation: activation)
+                      delete.wrappedValue = false
+                      // Commit retains activation for this result; a new request revokes it.
+                    })
+                })
+            }
+      }
+    }
+  }
+
+  private var ownedBotSourceToastOverlay: some View {
+    let vm = viewModel, owner = presentationOwner
+    let actualActivation = $botDialogActivationID, input = $isInputFocused
+    let readCurrent = makeOwnedBotDialogReader(activation: botDialogActivationID, requiresActiveAction: false)
+    let toast: ChatToastState? = {
+      guard usesOwnedBotWindow, let owner, let value = vm.state.toast,
+            case let .sourceCenter(origin, _)? = value.presentationTarget,
+            origin.sourceOccurrenceID == owner.occurrenceID,
+            origin.continuationEpoch == botDialogActivationID,
+            readCurrent() != nil else { return nil }
+      return value
+    }()
+    return BotSubSessionOwnedToastCanvas(toast: toast, onDismiss: { [weak vm] in vm?.consumeToast($0) })
+      .onChange(of: toast?.id) { [weak vm] id in
+        guard let vm, let value = vm.state.toast, value.id == id,
+              case let .sourceCenter(origin, _)? = value.presentationTarget,
+              origin.sourceOccurrenceID == owner?.occurrenceID,
+              actualActivation.wrappedValue == origin.continuationEpoch, readCurrent() != nil else { return }
+        // Original source showToast ends source editing, without touching a new dialog.
+        input.wrappedValue = false
+      }
+  }
+
+  private static func consumeOwnedBotToast(_ viewModel: ChatSessionViewModel, activation: UUID) {
+    guard let value = viewModel.state.toast,
+          value.presentationTarget?.origin.continuationEpoch == activation else { return }
+    viewModel.consumeToast(value)
+  }
+
+  /// Single UI execution helper. Only a committed action retains its VM to completion.
+  private static func executeBotSubSessionDelete(viewModel: ChatSessionViewModel,
+      operation: Binding<Bool>, presented: Binding<Bool>,
+      windowUI: BotSubSessionWindowRequestUI? = nil,
+      withdrawWindow: (@MainActor () -> Void)? = nil) {
+    guard !operation.wrappedValue else { return }
+    operation.wrappedValue = true
+    if let windowUI, let withdrawWindow {
+      let accepted = viewModel.removeWindowBotSubSession(ui: windowUI,
+        withdraw: withdrawWindow, completion: { [viewModel] _ in
+          withExtendedLifetime(viewModel) { operation.wrappedValue = false }
+        })
+      if !accepted { operation.wrappedValue = false }
+    } else {
+      viewModel.removeCurrentBotSubSession { [viewModel] error in
+        withExtendedLifetime(viewModel) {
+          operation.wrappedValue = false
+          if error == nil { presented.wrappedValue = false }
+        }
+      }
+    }
+  }
+
+  private static func executeBotSubSessionRename(viewModel: ChatSessionViewModel,
+      name: Binding<String>, operation: Binding<Bool>, presented: Binding<Bool>,
+      windowUI: BotSubSessionWindowRequestUI? = nil,
+      didDismissWindow: (@MainActor () -> Void)? = nil) {
+    let trimmedName = name.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmedName.isEmpty else {
+      if let windowUI { viewModel.showWindowBotRenameValidation(windowUI) }
+      return
+    }
+    guard !operation.wrappedValue else { return }
+    operation.wrappedValue = true
+    let completion: (NSError?) -> Void = { [viewModel] error in
+      withExtendedLifetime(viewModel) {
+        operation.wrappedValue = false
+        if let windowUI {
+          guard windowUI.isCurrentSource() else { return }
+          if error == nil {
+            Self.consumeOwnedBotToast(viewModel, activation: windowUI.origin.continuationEpoch)
+            presented.wrappedValue = false
+            didDismissWindow?()
+          }
+        } else if error == nil { presented.wrappedValue = false }
+      }
+    }
+    if let windowUI {
+      let accepted = viewModel.updateWindowBotSubSessionName(trimmedName, ui: windowUI, completion: completion)
+      if !accepted { operation.wrappedValue = false }
+    } else {
+      viewModel.updateCurrentBotSubSessionName(trimmedName, completion: completion)
+    }
+  }
+
   private func confirmTeamLifecycleAndDismiss() {
     guard let alert = viewModel.state.teamLifecycleAlert else {
       return
@@ -641,26 +1211,81 @@ public struct ChatView: View {
     notifyTeamLifecycleExitIfNeeded(teamId: alert.teamId)
   }
 
-  private var pushedRouteItemBinding: Binding<NEChatSwiftUIRoute?> {
-    Binding(
-      get: { pushedRoute },
+  private struct PushedRoutePresentation: Identifiable, Hashable {
+    let route: NEChatSwiftUIRoute
+    let receiptSource: ChatReadReceiptPresentationSource?
+    var settingLifetime: P2PSettingPageLifetime?
+
+    init(route: NEChatSwiftUIRoute, receiptSource: ChatReadReceiptPresentationSource?) {
+      self.route = route
+      if case .readReceipt = route { self.receiptSource = receiptSource }
+      else { self.receiptSource = nil }
+    }
+
+    var id: String {
+      if let receiptSource { return "readReceipt:\(receiptSource.token.uuidString)" }
+      if case let .mediaPreview(preview) = route {
+        return "mediaPreview:\(preview.kind.rawValue):\(preview.uiID)"
+      }
+      return route.id
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+      lhs.route == rhs.route && lhs.receiptSource == rhs.receiptSource
+    }
+    func hash(into hasher: inout Hasher) { hasher.combine(id) }
+  }
+
+  private struct AwaitingKeyboardRoutePresentation {
+    let presentation: PushedRoutePresentation
+    let generation: Int
+  }
+
+  private var currentRoutePresentation: PushedRoutePresentation? {
+    let state = viewModel.state.route
+    return state.currentRoute.map {
+      PushedRoutePresentation(route: $0, receiptSource: state.readReceiptPresentationSource)
+    }
+  }
+
+  private var pushedRouteItemBinding: Binding<PushedRoutePresentation?> {
+    let expectedID = pushedRoute?.id
+    return Binding(
+      // 自适应列内文本预览由覆盖页承担，不再进入导航栈。
+      get: { adaptiveTextPreviewPresentation == nil ? pushedRoute : nil },
       set: { nextRoute in
         if let nextRoute {
-          pushedRoute = nextRoute
-        } else {
+          guard currentRoutePresentation?.id == nextRoute.id else { return }
+          replacePushedRoute(nextRoute)
+        } else if adaptiveTextPreviewPresentation != nil {
+          // The column overlay never pushed a destination; the system's
+          // withdrawal of the absent stack entry must not close the preview.
+        } else if pushedRoute?.id == expectedID, currentRoutePresentation?.id == expectedID {
           handleSystemPushedRouteDismissal()
         }
       }
     )
   }
 
-  private var presentedMediaPreviewBinding: Binding<ChatMediaPreviewState?> {
-    Binding(
-      get: { presentedMediaPreview },
-      set: { nextPreview in
-        if let nextPreview {
-          presentedMediaPreview = nextPreview
-        } else {
+  private var adaptiveTextPreviewPresentation: PushedRoutePresentation? {
+    guard columnOverlayCenter != nil, let pushedRoute,
+          case .textPreview = pushedRoute.route else { return nil }
+    return pushedRoute
+  }
+
+  private struct PresentedMediaPreviewItem: Identifiable {
+    let preview: ChatMediaPreviewState
+    var id: String { preview.uiID }
+  }
+
+  private var presentedMediaPreviewBinding: Binding<PresentedMediaPreviewItem?> {
+    let expectedID = presentedMediaPreview?.uiID
+    return Binding(
+      get: { presentedMediaPreview.map(PresentedMediaPreviewItem.init(preview:)) },
+      set: { next in
+        if let next {
+          presentedMediaPreview = next.preview
+        } else if presentedMediaPreview?.uiID == expectedID {
           handlePresentedMediaPreviewDismissal()
         }
       }
@@ -668,6 +1293,7 @@ public struct ChatView: View {
   }
 
   private func handlePresentedMediaPreviewDismissal() {
+    guard isCurrentPresentation else { revokeOwnedPresentation(); return }
     guard presentedMediaPreview != nil else {
       return
     }
@@ -677,27 +1303,29 @@ public struct ChatView: View {
   }
 
   private func handleSystemPushedRouteDismissal() {
+    guard isCurrentPresentation else { revokeOwnedPresentation(); return }
     guard let closingRoute = pushedRoute else {
       return
     }
-    let shouldRestoreTimeline = shouldRestoreTimelinePosition(after: closingRoute)
+    let shouldRestoreTimeline = shouldRestoreTimelinePosition(after: closingRoute.route)
     if shouldRestoreTimeline {
       viewModel.restoreTimelinePositionAfterRouteReturnIfNeeded()
     } else {
       viewModel.discardTimelinePositionRestore()
     }
-    viewModel.refreshContactDisplayAfterUserProfileReturnIfNeeded(closingRoute)
-    pushedRoute = nil
+    viewModel.refreshContactDisplayAfterUserProfileReturnIfNeeded(closingRoute.route)
+    replacePushedRoute(nil)
     viewModel.clearRoute()
   }
 
   private func syncRoutePresentation() {
+    guard isCurrentPresentation else { revokeOwnedPresentation(); return }
     routePresentationGeneration += 1
     let generation = routePresentationGeneration
-    guard let route = viewModel.state.route.currentRoute else {
-      routeAwaitingKeyboardDismissalGeneration = nil
+    guard let route = currentRoutePresentation else {
+      routeAwaitingKeyboardDismissal = nil
       let returningRoute = pushedRoute
-      let shouldRestoreTimeline = returningRoute.map { shouldRestoreTimelinePosition(after: $0) } ?? false
+      let shouldRestoreTimeline = returningRoute.map { shouldRestoreTimelinePosition(after: $0.route) } ?? false
       if returningRoute != nil {
         if shouldRestoreTimeline {
           viewModel.restoreTimelinePositionAfterRouteReturnIfNeeded()
@@ -705,10 +1333,10 @@ public struct ChatView: View {
           viewModel.discardTimelinePositionRestore()
         }
         if let returningRoute {
-          viewModel.refreshContactDisplayAfterUserProfileReturnIfNeeded(returningRoute)
+          viewModel.refreshContactDisplayAfterUserProfileReturnIfNeeded(returningRoute.route)
         }
       }
-      pushedRoute = nil
+      replacePushedRoute(nil)
       updatePageVisibility()
       return
     }
@@ -719,17 +1347,19 @@ public struct ChatView: View {
     dismissInputBeforePresentingRoute(route, generation: generation)
   }
 
-  private func dismissInputBeforePresentingRoute(_ route: NEChatSwiftUIRoute,
+  private func dismissInputBeforePresentingRoute(_ route: PushedRoutePresentation,
                                                  generation: Int) {
     let shouldAwaitKeyboardDismissal = isInputFocused || isKeyboardVisible
-    routeAwaitingKeyboardDismissalGeneration = shouldAwaitKeyboardDismissal ? generation : nil
+    routeAwaitingKeyboardDismissal = shouldAwaitKeyboardDismissal
+      ? AwaitingKeyboardRoutePresentation(presentation: route, generation: generation) : nil
     viewModel.dismissInputKeyboard()
     guard shouldAwaitKeyboardDismissal else {
       scheduleRoutePresentationAfterInputSettles(route, generation: generation)
       return
     }
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.75) {
-      guard routeAwaitingKeyboardDismissalGeneration == generation else {
+      guard routeAwaitingKeyboardDismissal?.generation == generation,
+            routeAwaitingKeyboardDismissal?.presentation.id == route.id else {
         return
       }
       resumeRoutePresentationAfterKeyboardDismissal()
@@ -737,19 +1367,18 @@ public struct ChatView: View {
   }
 
   private func resumeRoutePresentationAfterKeyboardDismissal() {
-    guard let generation = routeAwaitingKeyboardDismissalGeneration else {
+    guard let awaiting = routeAwaitingKeyboardDismissal else {
       return
     }
-    guard let route = viewModel.state.route.currentRoute,
-          isCurrentRoutePresentation(route, generation: generation) else {
-      routeAwaitingKeyboardDismissalGeneration = nil
+    guard isCurrentRoutePresentation(awaiting.presentation, generation: awaiting.generation) else {
+      routeAwaitingKeyboardDismissal = nil
       return
     }
-    routeAwaitingKeyboardDismissalGeneration = nil
-    scheduleRoutePresentationAfterInputSettles(route, generation: generation)
+    routeAwaitingKeyboardDismissal = nil
+    scheduleRoutePresentationAfterInputSettles(awaiting.presentation, generation: awaiting.generation)
   }
 
-  private func scheduleRoutePresentationAfterInputSettles(_ route: NEChatSwiftUIRoute,
+  private func scheduleRoutePresentationAfterInputSettles(_ route: PushedRoutePresentation,
                                                           generation: Int) {
     DispatchQueue.main.async {
       guard isCurrentRoutePresentation(route, generation: generation) else {
@@ -764,21 +1393,57 @@ public struct ChatView: View {
     }
   }
 
-  private func isCurrentRoutePresentation(_ route: NEChatSwiftUIRoute,
+  private func isCurrentRoutePresentation(_ route: PushedRoutePresentation,
                                           generation: Int) -> Bool {
-    routePresentationGeneration == generation &&
-      viewModel.state.route.currentRoute?.id == route.id
+    isCurrentPresentation && routePresentationGeneration == generation &&
+      currentRoutePresentation?.id == route.id
   }
 
-  private func presentRoute(_ route: NEChatSwiftUIRoute) {
-    if case let .mediaPreview(preview) = route,
+  private func presentRoute(_ route: PushedRoutePresentation) {
+    guard isCurrentPresentation else { return }
+    if case let .mediaPreview(preview) = route.route,
        preview.kind == .image {
-      pushedRoute = nil
+      replacePushedRoute(nil)
       presentedMediaPreview = preview
       viewModel.clearRoute()
       return
     }
-    pushedRoute = route
+    replacePushedRoute(route)
+  }
+
+  private var childNavigationContext: NEAdaptiveNavigationContext? {
+    guard var context = navigationContext else { return nil }
+    context.depth += 1
+    context.isPresented = true
+    return context
+  }
+
+  private func replacePushedRoute(_ next: PushedRoutePresentation?) {
+    var accepted = next
+    if let old = pushedRoute, let next, old.id == next.id {
+      accepted?.settingLifetime = old.settingLifetime
+    } else {
+      pushedRoute?.settingLifetime?.retire()
+      if let next, case let .userSetting(context) = next.route,
+         let owner = presentationOwner, let ownedActions, let sourceActions,
+         ownedActions.isCurrentDetailPage != nil {
+        let vm = viewModel, actualRoute = $pushedRoute
+        let routeID = next.id
+        accepted?.settingLifetime = P2PSettingPageLifetime(
+          viewModel: P2PSettingViewModel(context: context, config: vm.config,
+            networkOperationGuard: { vm.state.clientRuntime.shouldShowNetworkWarning == false },
+            onOpenTeamChat: { _ in }),
+          actions: ownedActions, sourceActions: sourceActions,
+          isCurrentPage: { [weak vm, actualRoute] occurrence in
+            guard let vm, vm.presentationOwner == owner, !vm.isPresentationEnded,
+                  vm.state.route.currentRoute?.id == routeID,
+                  actualRoute.wrappedValue?.id == routeID,
+                  actualRoute.wrappedValue?.settingLifetime?.occurrenceID == occurrence else { return false }
+            return ownedActions.isCurrentDetailPage?() == true
+          })
+      }
+    }
+    pushedRoute = accepted
   }
 
   private var isTimelineActive: Bool {
@@ -788,12 +1453,60 @@ public struct ChatView: View {
   private var isTimelinePresentationActive: Bool {
     pushedRoute == nil &&
       presentedMediaPreview == nil &&
-      isApplicationActive
+      isApplicationActive &&
+      (presentationOwner == nil || (ownedPresentationVisibility?.shellVisible == true))
+  }
+
+  private var ownedPresentationVisibility: ChatPresentationVisibility? {
+    guard let presentationOwner else { return nil }
+    return viewModel.presentationVisibility(owner: presentationOwner)
+  }
+
+  private var isManagedInteractionAllowed: Bool {
+    guard presentationOwner != nil else { return true }
+    guard let visibility = ownedPresentationVisibility else { return false }
+    return visibility.shellVisible && visibility.isInteractive
+  }
+
+  private var isLocalTimelineContentVisible: Bool {
+    isTimelineReady && pushedRoute == nil && presentedMediaPreview == nil && isApplicationActive
+  }
+
+  private var isCurrentPresentation: Bool {
+    guard let presentationOwner else { return true }
+    return viewModel.presentationOwner == presentationOwner && !viewModel.isPresentationEnded
+  }
+
+  private func revokeOwnedPresentation() {
+    guard presentationOwner != nil else { return }
+    botDialogActivationID = UUID()
+    if isTimelineReady || isInputFocused || isKeyboardVisible {
+      viewModel.dismissInputKeyboard()
+    }
+    routePresentationGeneration += 1
+    routeAwaitingKeyboardDismissal = nil
+    shouldPresentBotSubSessionActionSheetAfterKeyboardDismissal = false
+    isBotSubSessionActionSheetPresented = false
+    isBotSubSessionRenamePresented = false
+    isBotSubSessionDeletePresented = false
+    isInputFocused = false
+    isKeyboardVisible = false
+    replacePushedRoute(nil)
+    presentedMediaPreview = nil
+    isTimelineReady = false
+    wasTimelinePresentationActive = false
   }
 
   private func updatePageVisibility() {
     let isVisible = isTimelineActive
-    viewModel.setPageVisible(isVisible)
+    if let presentationOwner {
+      // Delayed content callbacks intentionally carry no host fields. SwiftUI
+      // may retain an older View value for an onChange/scene callback.
+      viewModel.presentationVisibilityDidChange(.content(isLocalTimelineContentVisible),
+                                                owner: presentationOwner)
+    } else {
+      viewModel.setPageVisible(isVisible)
+    }
     guard isVisible != wasTimelinePresentationActive else {
       return
     }
@@ -856,26 +1569,28 @@ public struct ChatView: View {
   }
 
   private func closePushedRoute() {
+    guard isCurrentPresentation else { revokeOwnedPresentation(); return }
     // Mirror UIKit viewDidDisappear: stop any playing audio before
     // dismissing collection or other sub-routes.
     viewModel.stopActiveMedia()
-    let shouldRestoreTimeline = shouldRestoreTimelinePosition(after: pushedRoute)
+    let shouldRestoreTimeline = shouldRestoreTimelinePosition(after: pushedRoute?.route)
     if let pushedRoute {
-      viewModel.refreshContactDisplayAfterUserProfileReturnIfNeeded(pushedRoute)
+      viewModel.refreshContactDisplayAfterUserProfileReturnIfNeeded(pushedRoute.route)
     }
     if shouldRestoreTimeline {
       viewModel.restoreTimelinePositionAfterRouteReturnIfNeeded()
     } else {
       viewModel.discardTimelinePositionRestore()
     }
-    pushedRoute = nil
+    replacePushedRoute(nil)
     presentedMediaPreview = nil
     viewModel.clearRoute()
   }
 
-  private func childRouteBackAction(for route: NEChatSwiftUIRoute) -> () -> Void {
+  private func childRouteBackAction(for route: PushedRoutePresentation) -> () -> Void {
     {
-      guard self.pushedRoute?.id == route.id else {
+      guard self.isCurrentPresentation, self.pushedRoute?.id == route.id,
+            self.currentRoutePresentation?.id == route.id else {
         return
       }
       self.closePushedRoute()
@@ -883,6 +1598,7 @@ public struct ChatView: View {
   }
 
   private func openCreatedTeamChat(_ context: ChatSessionContext) {
+    guard isCurrentPresentation else { return }
     var transaction = Transaction()
     transaction.disablesAnimations = true
     withTransaction(transaction) {
@@ -896,13 +1612,16 @@ public struct ChatView: View {
     }
   }
 
-  private func openP2PChatFromUserProfile(accountId: String, title: String) {
-    guard !accountId.isEmpty,
+  private func openChatFromUserProfile(accountId: String,
+                                       title: String,
+                                       isRobot: Bool) {
+    guard isCurrentPresentation, !accountId.isEmpty,
           let conversationId = V2NIMConversationIdUtil.p2pConversationId(accountId) else {
       return
     }
+    let opensBotSubSessions = isRobot || viewModel.context.kind == .botSubSession
     let context = ChatSessionContext(
-      kind: .p2p,
+      kind: opensBotSubSessions ? .botSubSession : .p2p,
       conversationId: conversationId,
       title: title,
       sessionId: accountId,
@@ -912,7 +1631,9 @@ public struct ChatView: View {
     transaction.disablesAnimations = true
     withTransaction(transaction) {
       closePushedRoute()
-      let route = NEChatSwiftUIRoute.p2pChat(context)
+      let route = opensBotSubSessions
+        ? NEChatSwiftUIRoute.botSubSessionList(context)
+        : NEChatSwiftUIRoute.p2pChat(context)
       if let onReplaceChatRoute {
         onReplaceChatRoute(route)
       } else {
@@ -922,12 +1643,14 @@ public struct ChatView: View {
   }
 
   private func focusMessageAfterClosingRoute(_ row: MessageRowState) {
-    pushedRoute = nil
+    guard isCurrentPresentation else { return }
+    replacePushedRoute(nil)
     presentedMediaPreview = nil
     viewModel.focusMessage(row)
   }
 
   private func focusPinnedMessage(_ selection: PinMessageSelection) {
+    guard isCurrentPresentation else { return }
     NEChatSwiftUILogger.log(
       "messageJump route prepare \(messageJumpSelectionDescription(selection)) route=\(pushedRoute?.id ?? "nil") timelineActive=\(isTimelineActive) scene=\(scenePhase)"
     )
@@ -936,9 +1659,36 @@ public struct ChatView: View {
     NEChatSwiftUILogger.log(
       "messageJump route prepared \(messageJumpSelectionDescription(selection)) target=\(viewModel.timelineScrollTarget?.id ?? "pendingHistory") rows=\(viewModel.state.rows.count)"
     )
-    pushedRoute = nil
+    replacePushedRoute(nil)
     presentedMediaPreview = nil
     viewModel.clearRoute()
+  }
+
+  private func executePresentationCommand(_ envelope: ChatPresentationCommandEnvelope) -> ChatPresentationCommandResult {
+    guard presentationOwner == envelope.owner,
+          viewModel.presentationOwner == envelope.owner else { return .rejected(.wrongOwner) }
+    guard !viewModel.isPresentationEnded else { return .rejected(.ownerEnded) }
+    guard !viewModel.hasActiveNativeBoundaryPresentation else { return .rejected(.nativeBoundaryActive) }
+    guard let status = presentationCommands?.viewStatus else { return .rejected(.notReady) }
+    guard !status.hasLocalDialogOrSheet, !status.hasBlockingInteraction else { return .rejected(.busy) }
+    switch envelope.command {
+    case .returnToRoot:
+      guard !status.isAtRoot else { return .accepted }
+      cancelAwaitingRoutePresentation()
+      closePushedRoute()
+    case let .focus(selection):
+      guard !selection.opensConversationOnly else { return .rejected(.unsupportedCommand) }
+      cancelAwaitingRoutePresentation()
+      focusPinnedMessage(selection)
+    case .latestFromHistory, .restoreReadingPosition:
+      return .rejected(.unsupportedCommand)
+    }
+    return .accepted
+  }
+
+  private func cancelAwaitingRoutePresentation() {
+    routePresentationGeneration += 1
+    routeAwaitingKeyboardDismissal = nil
   }
 
   private func messageJumpSelectionDescription(_ selection: PinMessageSelection) -> String {
@@ -953,7 +1703,9 @@ public struct ChatView: View {
   }
 
   @ViewBuilder
-  private func routeDestination(_ route: NEChatSwiftUIRoute) -> some View {
+  private func routeDestination(_ route: NEChatSwiftUIRoute,
+                                receiptSource: ChatReadReceiptPresentationSource?,
+                                settingLifetime: P2PSettingPageLifetime? = nil) -> some View {
     switch route {
     case let .pinMessages(conversationId):
       PinMessagesView(
@@ -1093,10 +1845,10 @@ public struct ChatView: View {
       )
     case let .readReceipt(messageId, _):
       ReadReceiptView(
-        viewModel: ReadReceiptViewModel(
-          messageId: messageId,
-          networkOperationGuard: chatNetworkOperationGuard
-        ),
+        viewModel: receiptSource.map { source in
+          ReadReceiptViewModel.makeForExactMessage(viewModel.readReceiptMessage(for: source),
+                                                   networkOperationGuard: chatNetworkOperationGuard)
+        } ?? ReadReceiptViewModel(messageId: messageId, networkOperationGuard: chatNetworkOperationGuard),
         token: token
       )
     case let .aiRobot(state):
@@ -1163,7 +1915,8 @@ public struct ChatView: View {
         onOpenTeamChat: { context in
           openCreatedTeamChat(context)
         },
-        onBack: closePushedRoute
+        onBack: closePushedRoute,
+        ownedLifetime: settingLifetime
       )
     case let .teamSetting(teamId, context):
       TeamSettingRouteHostView(
@@ -1178,7 +1931,13 @@ public struct ChatView: View {
       )
     case let .userProfile(request):
       if let provider = viewModel.config.userProfilePushViewProviderWithChatRoute,
-         let profileView = provider(request, token, openP2PChatFromUserProfile) {
+         let profileView = provider(request, token, { accountId, title in
+           openChatFromUserProfile(
+             accountId: accountId,
+             title: title,
+             isRobot: request.isRobot
+           )
+         }) {
         profileView
           .environment(\.neChatChildRouteBackAction, closePushedRoute)
       } else if let provider = viewModel.config.userProfilePushViewProvider,
@@ -1379,18 +2138,6 @@ public struct ChatView: View {
   @ViewBuilder
   private var inputAccessory: some View {
     VStack(spacing: 0) {
-      if let inputTranslation = viewModel.state.inputTranslation {
-        ChatInputTranslationPanelView(
-          state: inputTranslation,
-          token: token,
-          onRequestLanguageSelection: {
-            isInputTranslationLanguagePickerPresented = true
-          },
-          onClose: { viewModel.closeInputTranslation() },
-          onStartOrUse: { viewModel.startOrUseInputTranslation() }
-        )
-      }
-
       if let customView = viewModel.config.inputAccessoryProvider?(
         ChatInputAccessoryContext(input: viewModel.state.input, session: viewModel.context)
       ) {
@@ -1420,6 +2167,7 @@ public struct ChatView: View {
       inputAccessory
       inputBar
     }
+    .offset(y: -keyboardAdjustment)
     .frame(minHeight: inputOverlayMinimumHeight, alignment: .top)
     .fixedSize(horizontal: false, vertical: true)
     .background(
@@ -1428,6 +2176,10 @@ public struct ChatView: View {
           .preference(
             key: ChatInputOverlayHeightPreferenceKey.self,
             value: proxy.size.height
+          )
+          .preference(
+            key: ChatInputOverlayBottomPreferenceKey.self,
+            value: proxy.frame(in: .global).maxY
           )
       }
     )
@@ -1445,13 +2197,9 @@ public struct ChatView: View {
     guard token.styleMode == .fun else {
       return Self.normalInputOverlayReservedHeight
     }
-    let reservedHeight = isKeyboardVisible
+    return isKeyboardVisible
       ? Self.funKeyboardInputOverlayReservedHeight
       : Self.funInputOverlayReservedHeight
-    guard viewModel.state.inputTranslation != nil else {
-      return reservedHeight
-    }
-    return reservedHeight + Self.inputTranslationPanelHeight
   }
 
   private var defaultInputBar: some View {
@@ -1463,7 +2211,8 @@ public struct ChatView: View {
       token: token,
       layout: viewModel.config.inputBarLayout,
       defaultPlaceholder: defaultInputPlaceholder,
-      morePanelTopSpacing: funTranslationMorePanelSpacing,
+      isFocusSuppressed: isBotSubSessionDialogPresented ||
+        !isManagedInteractionAllowed,
       onTextChange: { viewModel.updateInputText($0) },
       onSelectionChange: { viewModel.updateInputSelection($0) },
       onRichTextTitleChange: { viewModel.updateRichTextTitle($0) },
@@ -1489,6 +2238,12 @@ public struct ChatView: View {
     )
   }
 
+  private var isBotSubSessionDialogPresented: Bool {
+    isBotSubSessionActionSheetPresented ||
+      isBotSubSessionRenamePresented ||
+      isBotSubSessionDeletePresented
+  }
+
   private var chatNetworkOperationGuard: () -> Bool {
     {
       viewModel.state.clientRuntime.shouldShowNetworkWarning == false
@@ -1498,27 +2253,16 @@ public struct ChatView: View {
   fileprivate static let normalInputOverlayReservedHeight: CGFloat = 100
   fileprivate static let funInputOverlayReservedHeight: CGFloat = 90
   fileprivate static let funKeyboardInputOverlayReservedHeight: CGFloat = 60
-  fileprivate static let inputTranslationPanelHeight: CGFloat = 70
 
   private var defaultInputPlaceholder: String {
     if token.styleMode == .fun {
       return NEChatUIKitSwiftUIBundle.localized(
-        "fun_chat_input_placeholder",
+        "chat_input_placeholder_prompt",
         value: "Enter what you want to say..."
       )
     }
 
     return "\(NEChatUIKitSwiftUIBundle.localized("send_to", value: "Send to"))\(viewModel.title)"
-  }
-
-  private var funTranslationMorePanelSpacing: CGFloat {
-    guard token.styleMode == .fun,
-          !isKeyboardVisible,
-          viewModel.state.input.mode == .more,
-          viewModel.state.inputTranslation != nil else {
-      return 0
-    }
-    return 30
   }
 
   private var inputBarActions: ChatInputBarActions {
@@ -1892,7 +2636,7 @@ private struct TopPinnedMessageBanner: View {
       .clipped()
       .overlay {
         if isVideoTopMessage {
-          Image("video_play", bundle: NECommonUIKitSwiftUIBundle.bundle)
+          Image("video_play", bundle: NEBaseUIKitSwiftUIBundle.bundle)
             .resizable()
             .scaledToFit()
             .frame(width: 16, height: 16)
@@ -1965,6 +2709,14 @@ private struct TopPinnedMessageBanner: View {
 
 private struct ChatInputOverlayHeightPreferenceKey: PreferenceKey {
   static var defaultValue: CGFloat = ChatView.normalInputOverlayReservedHeight
+
+  static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+    value = max(value, nextValue())
+  }
+}
+
+private struct ChatInputOverlayBottomPreferenceKey: PreferenceKey {
+  static var defaultValue: CGFloat = 0
 
   static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
     value = max(value, nextValue())
@@ -2161,249 +2913,397 @@ struct UnsupportedRouteView: View {
   }
 }
 
-private struct ChatInputTranslationPanelView: View {
-  var state: ChatInputTranslationState
-  var token: ChatThemeToken
-  var onRequestLanguageSelection: () -> Void
-  var onClose: () -> Void
-  var onStartOrUse: () -> Void
-
-  var body: some View {
-    VStack(spacing: 0) {
-      HStack(spacing: 12) {
-        Button(action: onRequestLanguageSelection) {
-          Text(languageShortText)
-            .font(.system(size: 14))
-            .foregroundColor(token.incomingTextColor)
-            .frame(minWidth: 22, minHeight: 22)
-            .padding(.horizontal, 4)
-            .background(token.inputFieldBackground)
-            .overlay(
-              RoundedRectangle(cornerRadius: 2, style: .continuous)
-                .stroke(token.dividerColor, lineWidth: 1)
-            )
-        }
-        .buttonStyle(.plain)
-
-        Spacer()
-
-        NEChatCommonPresentation.commonIconButton(
-          imageName: "remove",
-          accessibilityLabel: NEChatUIKitSwiftUIBundle.localized("close", value: "Close"),
-          token: token,
-          renderingMode: .original,
-          size: CGSize(width: 16, height: 16),
-          foregroundColor: token.secondaryTextColor,
-          action: onClose
-        )
-        .frame(width: 40, height: 34)
-        .contentShape(Rectangle())
-      }
-      .frame(height: 34)
-      .padding(.horizontal, 12)
-
-      Rectangle()
-        .fill(token.dividerColor)
-        .frame(height: 1)
-        .padding(.horizontal, 12)
-
-      HStack(spacing: 10) {
-        Text(contentText)
-          .font(.system(size: 14))
-          .foregroundColor(contentColor)
-          .lineLimit(3)
-          .frame(maxWidth: .infinity, alignment: .leading)
-
-        Button(action: onStartOrUse) {
-          HStack(spacing: 4) {
-            if state.phase == .translating {
-              ProgressView()
-                .progressViewStyle(.circular)
-                .tint(token.accentColor)
-                .scaleEffect(0.65)
-            }
-            Text(actionTitle)
-              .font(.system(size: 14))
-              .foregroundColor(token.accentColor)
-            if state.phase == .translated {
-              Image(systemName: "chevron.right")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundColor(token.accentColor)
-            }
-          }
-          .frame(minWidth: 66, minHeight: 36)
-          .contentShape(Rectangle())
-        }
-        .disabled(state.phase == .translating)
-        .buttonStyle(.plain)
-      }
-      .frame(minHeight: 35)
-      .padding(.horizontal, 12)
-    }
-    .frame(minHeight: 70)
-    .background(token.inputBackground)
-  }
-
-  private var languageShortText: String {
-    guard let current = state.languages.first(where: { $0.code == state.selectedLanguage }) else {
-      return String(state.selectedLanguage.prefix(1))
-    }
-    return String(current.title.prefix(1))
-  }
-
-  private var contentText: String {
-    if state.phase == .translated, !state.translatedText.isEmpty {
-      return state.translatedText
-    }
-    return NEChatUIKitSwiftUIBundle.localized("translate_default", value: "Translate to")
-  }
-
-  private var contentColor: Color {
-    state.phase == .translated ? token.incomingTextColor : token.secondaryTextColor
-  }
-
-  private var actionTitle: String {
-    switch state.phase {
-    case .idle:
-      return NEChatUIKitSwiftUIBundle.localized("translate_sure", value: "AI Translate")
-    case .translating:
-      return NEChatUIKitSwiftUIBundle.localized("ai_translating", value: "AI Translating...")
-    case .translated:
-      return NEChatUIKitSwiftUIBundle.localized("translate_use", value: "Use")
-    }
-  }
-}
-
-private struct ChatInputTranslationLanguagePickerSheet: View {
-  var state: ChatInputTranslationState
-  var token: ChatThemeToken
-  var onSelect: (ChatTranslationLanguageState) -> Void
-  var onCancel: () -> Void
-
-  var body: some View {
-    VStack(spacing: 0) {
-      ZStack {
-        Text(NEChatUIKitSwiftUIBundle.localized("language_title", value: "Translate to"))
-          .font(.system(size: 16, weight: .semibold))
-          .foregroundColor(token.incomingTextColor)
-
-        HStack {
-          NEChatCommonPresentation.iconButton(
-            imageName: "arrowDown",
-            accessibilityLabel: NEChatUIKitSwiftUIBundle.localized("close", value: "Close"),
-            token: token,
-            renderingMode: .original,
-            size: CGSize(width: 20, height: 20),
-            foregroundColor: token.secondaryTextColor,
-            action: onCancel
-          )
-          .frame(width: 50, height: 50)
-          Spacer()
-        }
-        .padding(.leading, 16)
-      }
-      .frame(height: 50)
-
-      ScrollView {
-        LazyVStack(spacing: 0) {
-          ForEach(state.languages) { language in
-            Button {
-              onSelect(language)
-            } label: {
-              HStack(spacing: 12) {
-                Text(language.title)
-                  .font(.system(size: 16))
-                  .foregroundColor(language.code == state.selectedLanguage
-                    ? token.accentColor
-                    : token.incomingTextColor)
-                Spacer()
-                if language.code == state.selectedLanguage {
-                  NEChatCommonPresentation.iconView(
-                    imageName: "chat_map_select",
-                    token: token,
-                    renderingMode: .original,
-                    size: CGSize(width: 20, height: 16),
-                    foregroundColor: token.accentColor,
-                    accessibilityLabel: NEChatUIKitSwiftUIBundle.localized("selected", value: "Selected")
-                  )
-                }
-              }
-              .padding(.horizontal, 20)
-              .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
-              .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .background(languageRowBackground(for: language))
-          }
-        }
-        .padding(.top, 8)
-        .padding(.horizontal, token.styleMode == .fun ? 20 : 0)
-        .background(languageListBackground)
-        .clipShape(RoundedRectangle(
-          cornerRadius: token.styleMode == .fun ? 10 : 0,
-          style: .continuous
-        ))
-      }
-    }
-    .background(token.pageBackground.ignoresSafeArea())
-  }
-
-  @ViewBuilder
-  private func languageRowBackground(for language: ChatTranslationLanguageState) -> some View {
-    if token.styleMode == .fun,
-       language.code == state.selectedLanguage {
-      Color(hex: 0xF5F8FF)
-    } else {
-      Color.clear
-    }
-  }
-
-  private var languageListBackground: Color {
-    token.styleMode == .fun ? .white : .clear
-  }
-}
-
-private struct ChatTranslationPickerPresentationModifier: ViewModifier {
-  @ViewBuilder
-  func body(content: Content) -> some View {
-    if #available(iOS 16.4, *) {
-      content.presentationCornerRadius(0)
-    } else {
-      content
-    }
-  }
-}
-
 private struct ChatCompatibleNavigationDestinationModifier<Item: Hashable, Destination: View>: ViewModifier {
   @Binding var item: Item?
   let destination: (Item) -> Destination
 
   @ViewBuilder
   func body(content: Content) -> some View {
+    #if compiler(>=5.9)
     if #available(iOS 17.0, *) {
       content.navigationDestination(item: $item, destination: destination)
     } else {
-      content.background {
-        NavigationLink(isActive: Binding(
-          get: { item != nil },
-          set: { isPresented in
-            if !isPresented {
-              item = nil
-            }
+      legacyContent(content)
+    }
+    #else
+    legacyContent(content)
+    #endif
+  }
+
+  @ViewBuilder
+  private func legacyContent(_ content: Content) -> some View {
+    content.background {
+      NavigationLink(isActive: Binding(
+        get: { item != nil },
+        set: { isPresented in
+          if !isPresented {
+            item = nil
           }
-        )) {
-          if let item {
-            destination(item)
-              .id(item)
-          } else {
-            EmptyView()
-          }
-        } label: {
+        }
+      )) {
+        if let item {
+          destination(item)
+            .id(item)
+        } else {
           EmptyView()
         }
-        .hidden()
+      } label: {
+        EmptyView()
+      }
+      .hidden()
+    }
+  }
+}
+
+private struct BotSubSessionChatGuideView: View {
+  var title: String
+  var token: ChatThemeToken
+
+  var body: some View {
+    VStack(spacing: 24) {
+      Image("bot_sub_session_guide", bundle: NEChatUIKitSwiftUIBundle.bundle)
+        .resizable()
+        .scaledToFit()
+        .frame(width: 64, height: 64)
+        .accessibilityHidden(true)
+      Text(
+        String(
+          format: NEChatUIKitSwiftUIBundle.localized("bot_sub_session_guide", value: "Start chatting with %@"),
+          title
+        )
+      )
+      .font(.system(size: 24, weight: .semibold))
+      .foregroundColor(token.secondaryTextColor)
+      .multilineTextAlignment(.center)
+      .lineLimit(2)
+      .minimumScaleFactor(0.8)
+    }
+    .padding(.horizontal, 24)
+  }
+}
+
+private struct BotSubSessionChatActionSheet: View {
+  var title: String
+  var token: ChatThemeToken
+  var onCancel: () -> Void
+  var onRename: () -> Void
+  var onDelete: () -> Void
+
+  var body: some View {
+    ZStack(alignment: .bottom) {
+      Color.black.opacity(0.4)
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onCancel)
+
+      VStack(spacing: 0) {
+        Text(title)
+          .font(.system(size: 14))
+          .foregroundColor(token.secondaryTextColor)
+          .lineLimit(1)
+          .frame(maxWidth: .infinity, minHeight: 56)
+          .padding(.horizontal, 24)
+
+        Divider().foregroundColor(Color(hex: 0xF2F4F5))
+        actionButton(
+          title: NEChatUIKitSwiftUIBundle.localized("bot_sub_session_rename_action", value: "Rename"),
+          color: token.incomingTextColor,
+          action: onRename
+        )
+        Divider().foregroundColor(Color(hex: 0xF2F4F5))
+        actionButton(
+          title: NEChatUIKitSwiftUIBundle.localized("operation_delete", value: "Delete"),
+          color: Color(hex: 0xFC596A),
+          action: onDelete
+        )
+
+        Color(hex: 0xF2F4F5)
+          .frame(height: 10)
+
+        Button(action: onCancel) {
+          Text(NEChatUIKitSwiftUIBundle.localized("cancel", value: "Cancel"))
+            .font(.system(size: 16))
+            .foregroundColor(token.incomingTextColor)
+            .frame(maxWidth: .infinity, minHeight: 56)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.bottom, safeAreaBottom)
+      }
+      .background(Color.white)
+      .clipShape(BotSubSessionTopRoundedShape(radius: 28))
+    }
+    .onAppear { NECommonModalLayer.shared.activate(dismiss: onCancel) }
+    .onDisappear { NECommonModalLayer.shared.deactivate() }
+  }
+
+  private var safeAreaBottom: CGFloat {
+    UIApplication.shared.connectedScenes
+      .compactMap { $0 as? UIWindowScene }
+      .flatMap(\.windows)
+      .first(where: \.isKeyWindow)?
+      .safeAreaInsets.bottom ?? 0
+  }
+
+  private func actionButton(title: String,
+                            color: Color,
+                            action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      Text(title)
+        .font(.system(size: 16))
+        .foregroundColor(color)
+        .frame(maxWidth: .infinity, minHeight: 56)
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+  }
+}
+
+private struct BotSubSessionTopRoundedShape: Shape {
+  var radius: CGFloat
+
+  func path(in rect: CGRect) -> Path {
+    Path(
+      UIBezierPath(
+        roundedRect: rect,
+        byRoundingCorners: [.topLeft, .topRight],
+        cornerRadii: CGSize(width: radius, height: radius)
+      ).cgPath
+    )
+  }
+}
+
+private struct BotSubSessionChatRenameDialog: View {
+  @Binding var name: String
+  var isSaving: Bool
+  var token: ChatThemeToken
+  var onCancel: () -> Void
+  var onSave: () -> Void
+  @State private var isFocused = false
+
+  private var trimmedName: String {
+    name.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  var body: some View {
+    ZStack {
+      Color.black.opacity(0.4)
+
+      VStack(spacing: 0) {
+        Text(NEChatUIKitSwiftUIBundle.localized("bot_sub_session_rename_conversation", value: "Rename conversation"))
+          .font(.system(size: 20, weight: .semibold))
+          .foregroundColor(token.incomingTextColor)
+          .multilineTextAlignment(.center)
+
+        NEChatLimitedTextField(
+          text: $name,
+          isFocused: $isFocused,
+          characterLimit: 20,
+          fontSize: 16,
+          textColor: token.incomingTextColor,
+          tintColor: token.accentColor,
+          returnKeyType: .done,
+          accessibilityIdentifier: "botSubSession.rename.input",
+          isEnabled: !isSaving,
+          onSubmit: {
+            guard !trimmedName.isEmpty, !isSaving else {
+              return
+            }
+            onSave()
+          }
+        )
+          .padding(.horizontal, 12)
+          .frame(height: 48)
+          .background(Color.white)
+          .overlay {
+            RoundedRectangle(cornerRadius: 8)
+              .stroke(Color(hex: 0x337EFF), lineWidth: 1)
+          }
+          .clipShape(RoundedRectangle(cornerRadius: 8))
+          .padding(.top, 24)
+
+        HStack(spacing: 24) {
+          dialogButton(
+            title: NEChatUIKitSwiftUIBundle.localized("cancel", value: "Cancel"),
+            foreground: token.incomingTextColor,
+            background: Color(hex: 0xF2F4F5),
+            action: onCancel
+          )
+          dialogButton(
+            title: NEChatUIKitSwiftUIBundle.localized("bot_sub_session_save", value: "Save"),
+            foreground: .white,
+            background: token.accentColor,
+            action: onSave
+          )
+          .disabled(trimmedName.isEmpty || isSaving)
+          .opacity(trimmedName.isEmpty || isSaving ? 0.5 : 1)
+        }
+        .padding(.top, 16)
+      }
+      .padding(.horizontal, 24)
+      .padding(.vertical, 16)
+      .frame(width: UIScreen.main.bounds.width * 0.7)
+      .background(Color.white)
+      .clipShape(RoundedRectangle(cornerRadius: 16))
+      .offset(y: -40)
+    }
+    .onAppear {
+      resignCurrentFirstResponder()
+      isFocused = true
+    }
+    .onDisappear {
+      isFocused = false
+    }
+    .onChange(of: name) { value in
+      if value.count > 20 {
+        name = String(value.prefix(20))
       }
     }
+  }
+
+  private func dialogButton(title: String,
+                            foreground: Color,
+                            background: Color,
+                            action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      Text(title)
+        .font(.system(size: 16))
+        .foregroundColor(foreground)
+        .frame(maxWidth: .infinity)
+        .frame(height: 42)
+        .background(background)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+    .buttonStyle(.plain)
+  }
+}
+
+private func resignCurrentFirstResponder() {
+  UIApplication.shared.sendAction(
+    #selector(UIResponder.resignFirstResponder),
+    to: nil,
+    from: nil,
+    for: nil
+  )
+}
+
+private struct BotSubSessionChatDeleteDialog: View {
+  var title: String
+  var message: String
+  var isDeleting: Bool
+  var token: ChatThemeToken
+  var onCancel: () -> Void
+  var onDelete: () -> Void
+
+  var body: some View {
+    ZStack {
+      Color.black.opacity(0.4)
+
+      VStack(spacing: 0) {
+        Text(title)
+          .font(.system(size: 20, weight: .semibold))
+          .foregroundColor(token.incomingTextColor)
+          .multilineTextAlignment(.center)
+
+        Text(message)
+          .font(.system(size: 16))
+          .foregroundColor(token.secondaryTextColor)
+          .multilineTextAlignment(.center)
+          .fixedSize(horizontal: false, vertical: true)
+          .padding(.top, 16)
+
+        HStack(spacing: 24) {
+          dialogButton(
+            title: NEChatUIKitSwiftUIBundle.localized("cancel", value: "Cancel"),
+            foreground: token.incomingTextColor,
+            background: Color(hex: 0xF2F4F5),
+            action: onCancel
+          )
+          dialogButton(
+            title: NEChatUIKitSwiftUIBundle.localized("operation_delete", value: "Delete"),
+            foreground: .white,
+            background: token.accentColor,
+            action: onDelete
+          )
+          .disabled(isDeleting)
+          .opacity(isDeleting ? 0.5 : 1)
+        }
+        .padding(.top, 16)
+      }
+      .padding(.horizontal, 24)
+      .padding(.vertical, 16)
+      .frame(width: UIScreen.main.bounds.width * 0.7)
+      .background(Color.white)
+      .clipShape(RoundedRectangle(cornerRadius: 16))
+      .offset(y: -40)
+    }
+  }
+
+  private func dialogButton(title: String,
+                            foreground: Color,
+                            background: Color,
+                            action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      Text(title)
+        .font(.system(size: 16))
+        .foregroundColor(foreground)
+        .frame(maxWidth: .infinity)
+        .frame(height: 48)
+        .background(background)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+    .buttonStyle(.plain)
+  }
+}
+
+/// This wrapper stays above the chat's own pushed destination/preview. A
+/// covered page retains its occurrence; readiness is not its current visibility.
+private struct ChatPresentationCommandConsumer<Content: View>: View {
+  let owner: ChatPresentationOwner
+  @ObservedObject var channel: ChatPresentationCommandChannel
+  let readStatus: @MainActor () -> ChatPresentationViewStatus?
+  let statusChangeToken: ChatPresentationViewStatus?
+  let nativeStatusInvalidations: AnyPublisher<Void, Never>
+  let execute: (ChatPresentationCommandEnvelope) -> ChatPresentationCommandResult
+  @State private var consumerID = UUID()
+  let content: Content
+
+  init(owner: ChatPresentationOwner, channel: ChatPresentationCommandChannel,
+       readStatus: @escaping @MainActor () -> ChatPresentationViewStatus?,
+       statusChangeToken: ChatPresentationViewStatus?,
+       nativeStatusInvalidations: AnyPublisher<Void, Never>,
+       execute: @escaping (ChatPresentationCommandEnvelope) -> ChatPresentationCommandResult,
+       @ViewBuilder content: () -> Content) {
+    self.owner = owner
+    self.channel = channel
+    self.readStatus = readStatus
+    self.statusChangeToken = statusChangeToken
+    self.nativeStatusInvalidations = nativeStatusInvalidations
+    self.execute = execute
+    self.content = content()
+  }
+
+  var body: some View {
+    content
+      .onAppear {
+        guard channel.attachConsumer(id: consumerID, owner: owner, readViewStatus: readStatus) else { return }
+        if let id = channel.deliveryID { consume(id) }
+      }
+      .onChange(of: statusChangeToken) { _ in
+        channel.viewStatusDidChange(consumerID: consumerID, owner: owner)
+      }
+      .onReceive(nativeStatusInvalidations) { _ in
+        channel.viewStatusDidChange(consumerID: consumerID, owner: owner)
+      }
+      .onChange(of: channel.deliveryID) { id in
+        guard let id else { return }
+        consume(id)
+      }
+  }
+
+  private func consume(_ id: UUID) {
+    guard let envelope = channel.claim(id: id, owner: owner, consumerID: consumerID) else { return }
+    let result = execute(envelope)
+    channel.acknowledge(id: id, owner: owner, consumerID: consumerID, result: result)
   }
 }
 

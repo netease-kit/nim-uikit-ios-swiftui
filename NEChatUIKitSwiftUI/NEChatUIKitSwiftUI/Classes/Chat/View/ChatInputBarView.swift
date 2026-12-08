@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 import NEChatKit
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import SwiftUI
 
 private let richTextTitleCharacterLimit = 20
@@ -31,10 +31,16 @@ public struct ChatInputBarView: View {
   @State private var lastReportedInputFocused = false
   @State private var focusedInput: ChatInputFocusTarget?
   @State private var focusRequestGeneration = 0
+  @ObservedObject private var focusGate = NECommonChatFocusGate.shared
   public var token: ChatThemeToken
   public var layout: ChatInputBarLayout
   public var defaultPlaceholder: String?
-  public var morePanelTopSpacing: CGFloat
+  public var isFocusSuppressed: Bool
+
+  /// 覆盖页/弹窗打开时，聊天输入框整段时间都不再抢焦点。
+  private var effectivelySuppressed: Bool {
+    isFocusSuppressed || focusGate.isSuppressed
+  }
   public var onTextChange: (String) -> Void
   public var onSelectionChange: (NSRange) -> Void
   public var onRichTextTitleChange: (String) -> Void
@@ -57,7 +63,7 @@ public struct ChatInputBarView: View {
               token: ChatThemeToken,
               layout: ChatInputBarLayout = ChatInputBarLayout(),
               defaultPlaceholder: String? = nil,
-              morePanelTopSpacing: CGFloat = 0,
+              isFocusSuppressed: Bool = false,
               onTextChange: @escaping (String) -> Void,
               onSelectionChange: @escaping (NSRange) -> Void = { _ in },
               onRichTextTitleChange: @escaping (String) -> Void = { _ in },
@@ -79,7 +85,7 @@ public struct ChatInputBarView: View {
     self.token = token
     self.layout = layout
     self.defaultPlaceholder = defaultPlaceholder
-    self.morePanelTopSpacing = morePanelTopSpacing
+    self.isFocusSuppressed = isFocusSuppressed
     self.onTextChange = onTextChange
     self.onSelectionChange = onSelectionChange
     self.onRichTextTitleChange = onRichTextTitleChange
@@ -120,11 +126,16 @@ public struct ChatInputBarView: View {
         }
 
         if state.isEnabled && state.mode == .emoji {
-          EmojiPanelView(
+          UnifiedEmotionPanelView(
+            selection: Binding(
+              get: { state.emotionSelection },
+              set: { state.emotionSelection = $0 }
+            ),
             emojis: state.emojis,
             token: token,
-            onSelect: onEmojiSelect,
-            onDelete: onEmojiDelete,
+            resetRevision: state.panelResetRevision,
+            onEmojiSelect: onEmojiSelect,
+            onEmojiDelete: onEmojiDelete,
             onSend: onSend
           )
           .frame(height: bottomPanelHeight)
@@ -136,7 +147,6 @@ public struct ChatInputBarView: View {
             onSelect: onMoreAction
           )
           .frame(height: bottomPanelHeight)
-          .padding(.top, morePanelTopSpacing)
         } else if state.isEnabled && token.styleMode == .normal && state.mode == .voice {
           NormalVoiceRecordPanelView(
             state: $state,
@@ -171,18 +181,27 @@ public struct ChatInputBarView: View {
     .onChange(of: state.collapseRevision) { _ in
       collapseTextInput()
     }
+    .onChange(of: effectivelySuppressed) { suppressed in
+      if suppressed {
+        collapseTextInput()
+      }
+    }
     .onChange(of: state.focusRevision) { _ in
-      guard state.isEnabled else {
+      guard state.isEnabled, !effectivelySuppressed else {
         return
       }
       focusRequestGeneration &+= 1
+      // Repeated reply/focus actions keep the current editor and selection.
+      // Resigning first schedules an end-editing write that can erase the new request.
+      guard focusedInput != .body else { return }
       let generation = focusRequestGeneration
       let collapseRevision = state.collapseRevision
       focusedInput = nil
       DispatchQueue.main.async {
         guard focusRequestGeneration == generation,
               state.collapseRevision == collapseRevision,
-              state.isEnabled else {
+              state.isEnabled,
+              !effectivelySuppressed else {
           return
         }
         focusedInput = .body
@@ -197,79 +216,42 @@ public struct ChatInputBarView: View {
     }
   }
 
+  /// 对齐 Swift 的 ReplyView：两种皮肤都是「关闭 + 1px 分隔线 + 12pt 灰字」的整条 bar，
+  /// 背景固定 #EFF1F2，不用 Fun 的圆角胶囊。
   private var replyBar: some View {
-    Group {
-      if token.styleMode == .fun {
-        HStack(spacing: 0) {
-          MessageEmoticonTextView(
-            text: state.reply?.displayText ?? "",
-            token: token,
-            baseColor: token.secondaryTextColor
-          )
-          .font(.system(size: 13))
-          .lineLimit(2)
-          .truncationMode(.tail)
-          .padding(.leading, 5)
+    HStack(spacing: 0) {
+      replyCloseButton
 
-          Spacer(minLength: 0)
-          replyCloseButton
-            .frame(width: 40, height: 40)
-        }
-        .frame(height: 40)
-        .background(token.replyBackground)
-        .clipShape(RoundedRectangle(cornerRadius: token.controlCornerRadius, style: .continuous))
-        .padding(.leading, 48)
-        .padding(.trailing, 88)
-        .padding(.bottom, 8)
-      } else {
-        HStack(spacing: 0) {
-          replyCloseButton
+      Rectangle()
+        .fill(Color(hex: 0xD8DAE4))
+        .frame(width: 1, height: 20)
+        .padding(.trailing, 8)
 
-          Rectangle()
-            .fill(Color(hex: 0xD8DAE4))
-            .frame(width: 1, height: 20)
-            .padding(.trailing, 8)
-
-          MessageEmoticonTextView(
-            text: state.reply?.displayText ?? "",
-            token: token,
-            baseColor: token.secondaryTextColor
-          )
-          .font(.system(size: 13))
-          .lineLimit(1)
-          .truncationMode(.tail)
-          Spacer()
-        }
-        .padding(.leading, 0)
-        .padding(.trailing, 12)
-        .padding(.vertical, 6)
-        .background(token.replyBackground)
-      }
+      MessageEmoticonTextView(
+        text: state.reply?.displayText ?? "",
+        token: token,
+        baseColor: token.secondaryTextColor
+      )
+      .font(.system(size: 12))
+      .lineLimit(1)
+      .truncationMode(.tail)
+      Spacer(minLength: 0)
     }
+    .padding(.trailing, 12)
+    .padding(.vertical, 6)
+    .background(Color(hex: 0xEFF1F2))
   }
 
   @ViewBuilder
   private var replyCloseButton: some View {
-    if token.styleMode == .fun {
-      NEChatCommonPresentation.iconButton(
-        imageName: "fun_chat_input_reply_clear",
-        accessibilityLabel: NEChatUIKitSwiftUIBundle.localized("chat_cancel_reply", value: "Cancel reply"),
-        token: token,
-        renderingMode: .original,
-        size: CGSize(width: 14, height: 14),
-        action: onCancelReply
-      )
-      .frame(width: 34)
-    } else {
-      NEChatCommonPresentation.commonIconButton(
-        imageName: "remove",
-        accessibilityLabel: NEChatUIKitSwiftUIBundle.localized("chat_cancel_reply", value: "Cancel reply"),
-        token: token,
-        renderingMode: .original,
-        action: onCancelReply
-      )
-      .frame(width: 34)
-    }
+    NEChatCommonPresentation.commonIconButton(
+      imageName: "remove",
+      accessibilityLabel: NEChatUIKitSwiftUIBundle.localized("chat_cancel_reply", value: "Cancel reply"),
+      token: token,
+      renderingMode: .original,
+      action: onCancelReply
+    )
+    .frame(width: 34)
   }
 
   private var normalUILayout: some View {
@@ -484,7 +466,7 @@ public struct ChatInputBarView: View {
   }
 
   private var voiceButton: some View {
-    Text(NEChatUIKitSwiftUIBundle.localized("fun_hold_to_talk", value: "Hold to talk"))
+    Text(NEChatUIKitSwiftUIBundle.localized("chat_hold_to_talk", value: "Hold to talk"))
       .font(.system(size: 15, weight: .medium))
       .frame(maxWidth: .infinity)
       .frame(height: 38)
@@ -687,9 +669,12 @@ public struct ChatInputBarView: View {
 
   private var richTextTitleFocusBinding: Binding<Bool> {
     Binding(
-      get: { focusedInput == .title },
+      get: { !effectivelySuppressed && focusedInput == .title },
       set: { focused in
         if focused {
+          guard !effectivelySuppressed else {
+            return
+          }
           focusedInput = .title
         } else if focusedInput == .title {
           focusedInput = nil
@@ -742,7 +727,7 @@ public struct ChatInputBarView: View {
     }
     if token.styleMode == .fun {
       return NEChatUIKitSwiftUIBundle.localized(
-        "fun_chat_input_placeholder",
+        "chat_input_placeholder_prompt",
         value: "Enter what you want to say..."
       )
     }
@@ -819,9 +804,12 @@ public struct ChatInputBarView: View {
 
   private var bodyFocusBinding: Binding<Bool> {
     Binding(
-      get: { focusedInput == .body },
+      get: { !effectivelySuppressed && focusedInput == .body },
       set: { focused in
         if focused {
+          guard !effectivelySuppressed else {
+            return
+          }
           if state.mode != .text {
             onModeChange(.text)
           }

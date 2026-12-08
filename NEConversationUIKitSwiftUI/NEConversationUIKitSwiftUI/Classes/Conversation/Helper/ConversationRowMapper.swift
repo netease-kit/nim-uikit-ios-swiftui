@@ -4,7 +4,7 @@
 
 import Foundation
 import NEChatKit
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import NIMSDK
 
 enum ConversationRowMapper {
@@ -49,7 +49,9 @@ enum ConversationRowMapper {
       isStickTop: snapshot.stickTop,
       isMuted: snapshot.mute,
       isAtCurrentUser: isAt,
-      isOnline: targetKind == .p2p && !NEAIUserManager.shared.isAIUser(targetId ?? "") ? online : nil,
+      isOnline: targetKind == .p2p &&
+        !NEAIUserManager.shared.isAIUser(targetId ?? "") &&
+        !robot ? online : nil,
       isRobot: robot,
       sortOrder: snapshot.sortOrder
     )
@@ -105,6 +107,11 @@ enum ConversationRowMapper {
     let fallbackTitle = resolvedTitle(snapshot: snapshot, targetId: targetId)
     guard targetKind == .p2p, let targetId else {
       return (fallbackTitle, snapshot.shortName, snapshot.avatarURLString)
+    }
+    if let bot = NEAIRobotManager.shared.getBot(targetId) {
+      let name = bot.name?.trimmingCharacters(in: .whitespacesAndNewlines)
+      let title = name?.isEmpty == false ? name ?? targetId : targetId
+      return (title, title, bot.icon ?? snapshot.avatarURLString)
     }
     guard let user = ChatRepo.cachedSwiftUIDisplayUser(accountId: targetId) else {
       return (fallbackTitle, targetId, snapshot.avatarURLString)

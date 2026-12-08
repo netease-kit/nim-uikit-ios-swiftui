@@ -194,7 +194,7 @@ public enum ChatMessageMapper {
     let replyReference = ChatRepo.shared.replyReference(from: message)
     let suppressesDisplayedReply = shouldSuppressDisplayedReply(for: message)
 
-    return MessageRowState(
+    var row = MessageRowState(
       id: stableMessageId(for: message),
       serverId: message.messageServerId,
       conversationId: message.conversationId,
@@ -219,6 +219,8 @@ public enum ChatMessageMapper {
       topicRefer: topicReferState(for: message.topicRefer),
       customPayload: customPayloadState(for: message)
     )
+    row.sourceProvenance = ChatMessageSourceProvenance(identity: ChatSDKMessageIdentity(message: message))
+    return row
   }
 
   private static func isSystemMessage(_ message: V2NIMMessage) -> Bool {
@@ -419,7 +421,7 @@ public enum ChatMessageMapper {
     }
 
     let escapedKeyword = NSRegularExpression.escapedPattern(for: normalizedKeyword)
-    guard let regex = try? NSRegularExpression(pattern: escapedKeyword, options: []) else {
+    guard let regex = try? NSRegularExpression(pattern: escapedKeyword, options: [.caseInsensitive]) else {
       return []
     }
 
@@ -1344,7 +1346,19 @@ public enum ChatMessageMapper {
   }
 
   private static func shouldSuppressDisplayedReply(for message: V2NIMMessage) -> Bool {
-    isAIResponseMessage(message) &&
+    if message.topicRefer != nil,
+       let reply = message.threadReply,
+       let root = message.threadRoot {
+      let sameClientId = !(reply.messageClientId?.isEmpty ?? true) &&
+        reply.messageClientId == root.messageClientId
+      let sameServerId = !(reply.messageServerId?.isEmpty ?? true) &&
+        reply.messageServerId == root.messageServerId &&
+        reply.createTime == root.createTime
+      if sameClientId || sameServerId {
+        return true
+      }
+    }
+    return isAIResponseMessage(message) &&
       message.messageStatus.errorCode != operationSuccess
   }
 

@@ -13,6 +13,12 @@ public struct ChatTimelineView: View {
   @State private var lastLoadOlderTriggerId: String?
   @State private var lastLoadNewerTriggerId: String?
   @State private var hasUserScrolled = false
+  @State private var bottomIntentRevision = 0
+  @State private var bottomIntentDeadline: DispatchTime?
+  @State private var readingRestore: TimelineReadingRestore?
+  @State private var readingRestoreGeneration = 0
+  @State private var lastReadingAnchorID: String?
+  @State private var lastReadingAnchorDisplacement: CGFloat?
   @State private var isMomentumCancellationActive = false
   @State private var scheduledScrollTargetId: String?
   @State private var scheduledScrollTargetReason: ChatTimelineScrollTarget.Reason?
@@ -25,6 +31,9 @@ public struct ChatTimelineView: View {
   @State private var pendingPrependRestoreInitialRowCount = 0
   @State private var pendingPrependRestoreObservedRowsChange = false
   @State private var initialLatestRevealDeadline: Date?
+
+  var presentationEventHandler: ((ChatTimelinePresentationEvent) -> Void)? = nil
+  var adaptiveWidthDismissalEnabled = false
 
   public var rows: [MessageRowState]
   public var isLoadingOlder: Bool
@@ -155,6 +164,37 @@ public struct ChatTimelineView: View {
     self.onOperationDismiss = onOperationDismiss
   }
 
+  func timelinePresentationEvents(_ handler: @escaping (ChatTimelinePresentationEvent) -> Void) -> Self {
+    var next = self
+    next.presentationEventHandler = handler
+    return next
+  }
+
+  func dismissOperationsOnAdaptiveWidthChange(_ enabled: Bool) -> Self {
+    var next = self
+    next.adaptiveWidthDismissalEnabled = enabled
+    return next
+  }
+
+  private func businessID(for presentationID: String) -> String? {
+    if let row = rows.first(where: { $0.uiID == presentationID }) { return row.id }
+    return rows.allSatisfy { $0.presentationIdentity == nil } ? presentationID : nil
+  }
+
+  private func emitPresentationEvent(_ event: ChatTimelinePresentationEvent) {
+    if let presentationEventHandler {
+      presentationEventHandler(event)
+      return
+    }
+    switch event {
+    case let .loadOlder(anchorID): onLoadOlder(anchorID.flatMap(businessID(for:)))
+    case let .visibleAnchor(id): onVisibleAnchorChange(id.flatMap(businessID(for:)))
+    case let .visibleRows(ids): onVisibleRowsChange(Set(ids.compactMap(businessID(for:))))
+    case let .operation(operation, id):
+      if let id = businessID(for: id) { onOperationSelect(operation, id) }
+    }
+  }
+
   public var body: some View {
     GeometryReader { timelineGeometry in
       ZStack(alignment: .topLeading) {
@@ -166,23 +206,23 @@ public struct ChatTimelineView: View {
             )
               .frame(width: timelineGeometry.size.width, alignment: .leading)
               .padding(.top, Self.timelineVerticalPadding)
-          }
-          .background {
-            // Keep prepend-anchor guard coverage for: onContentSizeChange: handleTimelineContentSizeChanged
-            TimelineScrollViewProbe(
-              runtimeState: runtimeState,
-              isActive: isActive,
-              immediateBottomTarget: immediateBottomProbeTarget,
-              allowsBottomNormalization: { !isOlderPaginationSuspended },
-              shouldHandleContentSizeChange: { hasPendingTimelineContentSizeWork },
-              onContentSizeChange: { handleTimelineContentSizeChanged(with: proxy) },
-              onContentOffsetChange: {
-                stabilizeExplicitAnchorAfterNativeGeometryChange(
-                  with: proxy,
-                  source: "contentOffset"
+              .background {
+                // Keep prepend-anchor guard coverage for: onContentSizeChange: handleTimelineContentSizeChanged
+                TimelineScrollViewProbe(
+                  runtimeState: runtimeState,
+                  isActive: isActive,
+                  immediateBottomTarget: immediateBottomProbeTarget,
+                  allowsBottomNormalization: { !isOlderPaginationSuspended },
+                  shouldHandleContentSizeChange: { hasPendingTimelineContentSizeWork },
+                  onContentSizeChange: { handleTimelineContentSizeChanged(with: proxy) },
+                  onContentOffsetChange: {
+                    stabilizeExplicitAnchorAfterNativeGeometryChange(
+                      with: proxy,
+                      source: "contentOffset"
+                    )
+                  }
                 )
               }
-            )
           }
           .coordinateSpace(name: "chatTimeline")
           .scrollDisabled(isMomentumCancellationActive)
@@ -194,6 +234,7 @@ public struct ChatTimelineView: View {
               .onChanged { value in
                 handleTimelineDragChanged(
                   from: value.startLocation,
+                  translation: value.translation,
                   with: proxy
                 )
               }
@@ -284,7 +325,24 @@ public struct ChatTimelineView: View {
             }
             updateViewportHeightIfNeeded(height)
             consume(scrollTarget, with: proxy)
+            captureBottomIntentIfNeeded()
             pinBottomIfNeeded(with: proxy)
+            applyReadingRestoreIfNeeded(with: proxy, source: "heightChange")
+          }
+          .onChange(of: timelineGeometry.size.width) { width in
+            guard isActive, width > 0, width.isFinite else { return }
+            // Snapshot before the menu guard: a width-only posture change must
+            // still record the bottom or reading intent. The bottom branch and
+            // the reading branch are mutually exclusive by their own guards.
+            captureBottomIntentIfNeeded()
+            captureReadingRestoreIfNeeded()
+            if let restore = readingRestore {
+              // Do not depend on a later layout callback: the relayout can settle
+              // without another content-size or preference delivery.
+              scheduleReadingRestoreRecheck(generation: restore.generation, with: proxy)
+            }
+            guard adaptiveWidthDismissalEnabled, operationMenu != nil else { return }
+            onOperationDismiss()
           }
           .onChange(of: scrollTarget?.id) { _ in
             guard isActive else {
@@ -320,7 +378,7 @@ public struct ChatTimelineView: View {
             }
             pinBottomIfNeeded(with: proxy)
           }
-          .onChange(of: rows.last?.id) { _ in
+          .onChange(of: rows.last?.uiID) { _ in
             guard isActive else {
               return
             }
@@ -350,7 +408,7 @@ public struct ChatTimelineView: View {
             reapplyScheduledPrependRestoreIfNeeded(scrollTarget, with: proxy, source: "rowsCount")
             consume(scrollTarget, with: proxy)
           }
-          .onChange(of: rows.first?.id) { _ in
+          .onChange(of: rows.first?.uiID) { _ in
             guard isActive else {
               return
             }
@@ -451,7 +509,10 @@ public struct ChatTimelineView: View {
             MessageOperationMenu(
               menu: operationMenu,
               token: token,
-              onSelect: onOperationSelect
+              onSelect: { operation, _ in
+                emitPresentationEvent(.operation(operation, targetID: operationMenu.uiMessageID))
+              },
+              onDismiss: onOperationDismiss
             )
             .position(operationMenuPosition(for: operationMenu, in: geometry.size))
           }
@@ -481,7 +542,7 @@ public struct ChatTimelineView: View {
   private func timelineRowContent(with proxy: ScrollViewProxy,
                                   timelineWidth: CGFloat) -> some View {
     timelineHeader
-    ForEach(rows) { row in
+    ForEach(rows, id: \.uiID) { row in
       timelineRow(
         row,
         with: proxy,
@@ -519,7 +580,7 @@ public struct ChatTimelineView: View {
     VStack(spacing: token.rowVerticalSpacing) {
       if let timeDividerText = row.timeDividerText, !timeDividerText.isEmpty {
         timeDivider(timeDividerText)
-          .id("time-divider-\(row.id)")
+          .id("time-divider-\(row.uiID)")
       }
 
       Group {
@@ -551,17 +612,17 @@ public struct ChatTimelineView: View {
       .background {
         ZStack {
           rowFrameProbe(
-            for: row.id,
+            for: row.uiID,
             measurementGeneration: visibilityMeasurementGeneration
           )
-          latestRowFrameProbe(for: row.id)
+          latestRowFrameProbe(for: row.uiID)
         }
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
-    .id(row.id)
+    .id(row.uiID)
     .background {
-      explicitAnchorFrameProbe(for: row.id, with: proxy)
+      explicitAnchorFrameProbe(for: row.uiID, with: proxy)
     }
   }
 
@@ -584,7 +645,7 @@ public struct ChatTimelineView: View {
         onBodyTap: handleBubbleTap,
         onBodyLongPress: handleBubbleLongPress,
         isMultiSelecting: isMultiSelecting,
-        isTextSelectionActive: operationMenu?.messageId == row.id,
+        isTextSelectionActive: operationMenu?.uiMessageID == row.uiID,
         onTextSelectionChange: onTextSelectionChange
       )
   }
@@ -608,9 +669,10 @@ public struct ChatTimelineView: View {
   }
 
   private func handleBubbleLongPress(row: MessageRowState) {
-    if !isMultiSelecting {
-      onLongPress(row)
+    guard !isMultiSelecting else {
+      return
     }
+    onLongPress(row)
   }
 
   @ViewBuilder
@@ -641,8 +703,8 @@ public struct ChatTimelineView: View {
   }
 
   private var operationMenuTargetsSelectableText: Bool {
-    guard let messageId = operationMenu?.messageId,
-          let row = rows.first(where: { $0.id == messageId }) else {
+    guard let messageId = operationMenu?.uiMessageID,
+          let row = rows.first(where: { $0.uiID == messageId }) else {
       return false
     }
     return isSelectableTextContent(row.content)
@@ -678,7 +740,7 @@ public struct ChatTimelineView: View {
     guard operationMenuTargetsSelectableText else {
       return [bounds]
     }
-    guard let selectableFrame = selectableTextFrames[menu.messageId] else {
+    guard let selectableFrame = selectableTextFrames[menu.uiMessageID] else {
       return [bounds]
     }
 
@@ -760,7 +822,7 @@ public struct ChatTimelineView: View {
     if isActive,
        let target = scrollTarget,
        target.reason == .explicitAnchor,
-       target.messageId == rowId {
+       target.uiMessageID == rowId {
       ZStack {
         GeometryReader { geometry in
           Color.clear.preference(
@@ -785,7 +847,7 @@ public struct ChatTimelineView: View {
 
   @ViewBuilder
   private func latestRowFrameProbe(for rowId: String) -> some View {
-    if rows.last?.id == rowId {
+    if rows.last?.uiID == rowId {
       GeometryReader { geometry in
         Color.clear.preference(
           key: TimelineLatestRowFramePreferenceKey.self,
@@ -859,10 +921,10 @@ public struct ChatTimelineView: View {
       logLoadOlderDecision("blocked.loadingOlder", source: source)
       return
     }
-    let triggerId = rows.first?.id
+    let triggerId = rows.first?.uiID
     if lastLoadOlderTriggerId != triggerId {
       lastLoadOlderTriggerId = triggerId
-      let loadOlderAnchorId = runtimeState.visibleTopMessageId() ?? rows.first?.id
+      let loadOlderAnchorId = runtimeState.visibleTopMessageId() ?? rows.first?.uiID
       flushVisibleRowsNotificationIfNeeded()
       guard preparePrependContentOffsetCompensation(
         triggerId: triggerId,
@@ -874,7 +936,7 @@ public struct ChatTimelineView: View {
         )
         return
       }
-      onLoadOlder(loadOlderAnchorId)
+      emitPresentationEvent(.loadOlder(anchorID: loadOlderAnchorId))
       activateLoadOlderGestureThrottle()
       activateLoadOlderTopExitGate()
       runtimeState.lastLoadOlderRequestDragGeneration = runtimeState.loadOlderGestureGeneration
@@ -888,6 +950,13 @@ public struct ChatTimelineView: View {
     guard hasUserScrolled, scrollTarget == nil, !rows.isEmpty else {
       return
     }
+    // 无障碍快照也会准备离屏内容并触发 onAppear：只有底部锚点真正落在可视区域时
+    // 才允许继续拉取历史，避免快照/离屏回调触发分页（与 UIKit willDisplay 的保护对齐）。
+    let viewportHeight = runtimeState.lastMeasuredViewportHeight
+    if let bottomFrame = runtimeState.bottomAnchorFrame, viewportHeight > 0 {
+      let viewport = CGRect(x: 0, y: 0, width: CGFloat.greatestFiniteMagnitude, height: viewportHeight)
+      guard bottomFrame.intersects(viewport) else { return }
+    }
     guard hasMoreNewer else {
       resetLoadNewerTriggerIfNeeded()
       return
@@ -895,7 +964,7 @@ public struct ChatTimelineView: View {
     guard !isLoadingNewer else {
       return
     }
-    let triggerId = rows.last?.id
+    let triggerId = rows.last?.uiID
     if lastLoadNewerTriggerId != triggerId {
       lastLoadNewerTriggerId = triggerId
       flushVisibleRowsNotificationIfNeeded()
@@ -934,7 +1003,7 @@ public struct ChatTimelineView: View {
     runtimeState.pendingPrependCompensation = TimelinePrependCompensationState(
       generation: runtimeState.prependCompensationGeneration + 1,
       triggerId: triggerId,
-      firstRowId: rows.first?.id,
+      firstRowId: rows.first?.uiID,
       rowCount: rows.count,
       contentHeight: scrollView.contentSize.height,
       contentOffsetY: scrollView.contentOffset.y,
@@ -943,7 +1012,7 @@ public struct ChatTimelineView: View {
     )
     runtimeState.prependCompensationGeneration += 1
     NEChatSwiftUILogger.log(
-      "timeline prependCompensation prepare generation=\(runtimeState.prependCompensationGeneration) trigger=\(triggerId ?? "nil") anchor=\(anchorId ?? "nil") rows=\(rows.count) first=\(rows.first?.id ?? "nil") visibleTop=\(runtimeState.visibleTopMessageId() ?? "nil") height=\(scrollView.contentSize.height) offsetY=\(scrollView.contentOffset.y) insetTop=\(scrollView.adjustedContentInset.top) boundsH=\(scrollView.bounds.height)"
+      "timeline prependCompensation prepare generation=\(runtimeState.prependCompensationGeneration) trigger=\(triggerId ?? "nil") anchor=\(anchorId ?? "nil") rows=\(rows.count) first=\(rows.first?.uiID ?? "nil") visibleTop=\(runtimeState.visibleTopMessageId() ?? "nil") height=\(scrollView.contentSize.height) offsetY=\(scrollView.contentOffset.y) insetTop=\(scrollView.adjustedContentInset.top) boundsH=\(scrollView.bounds.height)"
     )
     return true
   }
@@ -962,7 +1031,7 @@ public struct ChatTimelineView: View {
             !rows.isEmpty else {
         return
       }
-      let loadOlderAnchorId = runtimeState.visibleTopMessageId() ?? rows.first?.id
+      let loadOlderAnchorId = runtimeState.visibleTopMessageId() ?? rows.first?.uiID
       guard preparePrependContentOffsetCompensation(
         triggerId: triggerId,
         anchorId: loadOlderAnchorId
@@ -971,7 +1040,7 @@ public struct ChatTimelineView: View {
         resetLoadOlderTriggerIfNeeded()
         return
       }
-      onLoadOlder(loadOlderAnchorId)
+      emitPresentationEvent(.loadOlder(anchorID: loadOlderAnchorId))
       activateLoadOlderGestureThrottle()
       activateLoadOlderTopExitGate()
       runtimeState.lastLoadOlderRequestDragGeneration = gestureGeneration
@@ -1062,7 +1131,7 @@ public struct ChatTimelineView: View {
       )
       return
     }
-    guard rows.first?.id != state.firstRowId else {
+    guard rows.first?.uiID != state.firstRowId else {
       logTimelineSmoothness(
         "prependScheduleSkipped source=\(source) reason=firstUnchanged oldFirst=\(state.firstRowId ?? "nil")"
       )
@@ -1117,6 +1186,7 @@ public struct ChatTimelineView: View {
       with: proxy,
       source: "contentSize"
     )
+    applyReadingRestoreIfNeeded(with: proxy, source: "contentSize")
     pinBottomIfNeeded(with: proxy)
     guard let generation = runtimeState.pendingPrependCompensation?.generation else {
       logTimelineSmoothness("contentSizeChanged reason=noPending")
@@ -1178,7 +1248,7 @@ public struct ChatTimelineView: View {
       )
       return
     }
-    guard rows.first?.id != state.firstRowId else {
+    guard rows.first?.uiID != state.firstRowId else {
       logTimelineSmoothness(
         "prependApplySkipped source=\(source) reason=firstUnchanged generation=\(generation) oldFirst=\(state.firstRowId ?? "nil")"
       )
@@ -1260,7 +1330,7 @@ public struct ChatTimelineView: View {
       activateActivePrependScrollSuppression()
       activateLoadOlderGestureThrottle()
       NEChatSwiftUILogger.log(
-        "timeline prependCompensation skipActivePullDown generation=\(generation) source=\(source) final=\(isFinalAttempt) trigger=\(state.triggerId ?? "nil") anchor=\(state.anchorRowId ?? "nil") rows=\(rows.count) first=\(rows.first?.id ?? "nil") visibleTop=\(runtimeState.visibleTopMessageId() ?? "nil") visibleTopIndex=\(runtimeState.visibleTopRowIndex().map(String.init) ?? "nil") deltaHeight=\(incrementalDeltaHeight) applied=\(state.appliedCount) oldHeight=\(currentContentHeight - incrementalDeltaHeight) newHeight=\(currentContentHeight) baselineY=\(state.contentOffsetY) currentY=\(currentOffsetY) targetY=\(targetOffsetY) jumpY=\(targetOffsetY - currentOffsetY) dragging=\(preAdjustmentDragging) decelerating=\(preAdjustmentDecelerating) timelineDragging=\(runtimeState.isDraggingTimeline) velocityY=\(velocityY) interactionGen=\(runtimeState.dragInteractionGeneration) pendingInteractionGen=\(state.interactionGeneration)"
+        "timeline prependCompensation skipActivePullDown generation=\(generation) source=\(source) final=\(isFinalAttempt) trigger=\(state.triggerId ?? "nil") anchor=\(state.anchorRowId ?? "nil") rows=\(rows.count) first=\(rows.first?.uiID ?? "nil") visibleTop=\(runtimeState.visibleTopMessageId() ?? "nil") visibleTopIndex=\(runtimeState.visibleTopRowIndex().map(String.init) ?? "nil") deltaHeight=\(incrementalDeltaHeight) applied=\(state.appliedCount) oldHeight=\(currentContentHeight - incrementalDeltaHeight) newHeight=\(currentContentHeight) baselineY=\(state.contentOffsetY) currentY=\(currentOffsetY) targetY=\(targetOffsetY) jumpY=\(targetOffsetY - currentOffsetY) dragging=\(preAdjustmentDragging) decelerating=\(preAdjustmentDecelerating) timelineDragging=\(runtimeState.isDraggingTimeline) velocityY=\(velocityY) interactionGen=\(runtimeState.dragInteractionGeneration) pendingInteractionGen=\(state.interactionGeneration)"
       )
       completePrependContentOffsetCompensation(generation: generation, source: "\(source).activePullDown")
       return
@@ -1277,7 +1347,7 @@ public struct ChatTimelineView: View {
       activateActivePrependScrollSuppression()
       activateLoadOlderGestureThrottle()
       NEChatSwiftUILogger.log(
-        "timeline prependCompensation skipUserScroll generation=\(generation) source=\(source) final=\(isFinalAttempt) trigger=\(state.triggerId ?? "nil") rows=\(rows.count) first=\(rows.first?.id ?? "nil") visibleTop=\(runtimeState.visibleTopMessageId() ?? "nil") deltaHeight=\(incrementalDeltaHeight) applied=\(state.appliedCount) oldHeight=\(currentContentHeight - incrementalDeltaHeight) newHeight=\(currentContentHeight) baselineY=\(state.contentOffsetY) currentY=\(currentOffsetY) dragging=\(preAdjustmentDragging) decelerating=\(preAdjustmentDecelerating) timelineDragging=\(runtimeState.isDraggingTimeline) velocityY=\(velocityY)"
+        "timeline prependCompensation skipUserScroll generation=\(generation) source=\(source) final=\(isFinalAttempt) trigger=\(state.triggerId ?? "nil") rows=\(rows.count) first=\(rows.first?.uiID ?? "nil") visibleTop=\(runtimeState.visibleTopMessageId() ?? "nil") deltaHeight=\(incrementalDeltaHeight) applied=\(state.appliedCount) oldHeight=\(currentContentHeight - incrementalDeltaHeight) newHeight=\(currentContentHeight) baselineY=\(state.contentOffsetY) currentY=\(currentOffsetY) dragging=\(preAdjustmentDragging) decelerating=\(preAdjustmentDecelerating) timelineDragging=\(runtimeState.isDraggingTimeline) velocityY=\(velocityY)"
       )
       completePrependContentOffsetCompensation(generation: generation, source: source)
       return
@@ -1290,7 +1360,7 @@ public struct ChatTimelineView: View {
     state.contentOffsetY = scrollView.contentOffset.y
     runtimeState.pendingPrependCompensation = state
     NEChatSwiftUILogger.log(
-      "timeline prependCompensation apply generation=\(generation) source=\(source) final=\(isFinalAttempt) trigger=\(state.triggerId ?? "nil") rows=\(rows.count) first=\(rows.first?.id ?? "nil") visibleTop=\(runtimeState.visibleTopMessageId() ?? "nil") deltaHeight=\(incrementalDeltaHeight) applied=\(state.appliedCount) oldHeight=\(currentContentHeight - incrementalDeltaHeight) newHeight=\(currentContentHeight) baseY=\(compensationBaseOffsetY) fromY=\(currentOffsetY) toY=\(targetOffsetY) currentY=\(scrollView.contentOffset.y) dragging=\(scrollView.isDragging) decelerating=\(scrollView.isDecelerating) velocityY=\(velocityY)"
+      "timeline prependCompensation apply generation=\(generation) source=\(source) final=\(isFinalAttempt) trigger=\(state.triggerId ?? "nil") rows=\(rows.count) first=\(rows.first?.uiID ?? "nil") visibleTop=\(runtimeState.visibleTopMessageId() ?? "nil") deltaHeight=\(incrementalDeltaHeight) applied=\(state.appliedCount) oldHeight=\(currentContentHeight - incrementalDeltaHeight) newHeight=\(currentContentHeight) baseY=\(compensationBaseOffsetY) fromY=\(currentOffsetY) toY=\(targetOffsetY) currentY=\(scrollView.contentOffset.y) dragging=\(scrollView.isDragging) decelerating=\(scrollView.isDecelerating) velocityY=\(velocityY)"
     )
     if completePrependContentOffsetCompensationIfAnchorRestored(
       state,
@@ -1365,7 +1435,7 @@ public struct ChatTimelineView: View {
     state.contentOffsetY = scrollView.contentOffset.y
     runtimeState.pendingPrependCompensation = state
     NEChatSwiftUILogger.log(
-      "timeline prependCompensation anchorHoldReapply generation=\(generation) source=\(source) final=\(isFinalAttempt) trigger=\(state.triggerId ?? "nil") rows=\(rows.count) first=\(rows.first?.id ?? "nil") visibleTop=\(runtimeState.visibleTopMessageId() ?? "nil") applied=\(state.appliedCount) fromY=\(currentOffsetY) toY=\(intendedOffsetY) currentY=\(scrollView.contentOffset.y) driftY=\(driftY) contentH=\(currentContentHeight) dragging=\(scrollView.isDragging) decelerating=\(scrollView.isDecelerating) timelineDragging=\(runtimeState.isDraggingTimeline) velocityY=\(velocityY)"
+      "timeline prependCompensation anchorHoldReapply generation=\(generation) source=\(source) final=\(isFinalAttempt) trigger=\(state.triggerId ?? "nil") rows=\(rows.count) first=\(rows.first?.uiID ?? "nil") visibleTop=\(runtimeState.visibleTopMessageId() ?? "nil") applied=\(state.appliedCount) fromY=\(currentOffsetY) toY=\(intendedOffsetY) currentY=\(scrollView.contentOffset.y) driftY=\(driftY) contentH=\(currentContentHeight) dragging=\(scrollView.isDragging) decelerating=\(scrollView.isDecelerating) timelineDragging=\(runtimeState.isDraggingTimeline) velocityY=\(velocityY)"
     )
     if isFinalAttempt {
       completePrependContentOffsetCompensation(generation: generation, source: "\(source).anchorHoldFinal")
@@ -1457,12 +1527,12 @@ public struct ChatTimelineView: View {
 
   private func completeStalePrependContentOffsetCompensationIfNeeded(source: String) {
     guard let state = runtimeState.pendingPrependCompensation,
-          rows.count <= state.rowCount || rows.first?.id == state.firstRowId else {
+          rows.count <= state.rowCount || rows.first?.uiID == state.firstRowId else {
       logTimelineSmoothness("prependCompleteStaleSkipped source=\(source)")
       return
     }
     NEChatSwiftUILogger.log(
-      "timeline prependCompensation completeStale generation=\(state.generation) source=\(source) rows=\(rows.count) first=\(rows.first?.id ?? "nil") trigger=\(state.triggerId ?? "nil")"
+      "timeline prependCompensation completeStale generation=\(state.generation) source=\(source) rows=\(rows.count) first=\(rows.first?.uiID ?? "nil") trigger=\(state.triggerId ?? "nil")"
     )
     runtimeState.prependCompensationGeneration += 1
     runtimeState.pendingPrependCompensation = nil
@@ -1471,7 +1541,7 @@ public struct ChatTimelineView: View {
 
   private func completeUnchangedPrependLoadIfNeeded() -> Bool {
     guard let state = runtimeState.pendingPrependCompensation,
-          rows.count <= state.rowCount || rows.first?.id == state.firstRowId else {
+          rows.count <= state.rowCount || rows.first?.uiID == state.firstRowId else {
       return false
     }
 
@@ -1487,7 +1557,7 @@ public struct ChatTimelineView: View {
     runtimeState.suppressLoadOlderUntilNextUserDrag = true
     runtimeState.lastLoadOlderDecisionSignature = ""
     logTimelineSmoothness(
-      "prependCompleteUnchanged rows=\(rows.count) first=\(rows.first?.id ?? "nil")"
+      "prependCompleteUnchanged rows=\(rows.count) first=\(rows.first?.uiID ?? "nil")"
     )
     return true
   }
@@ -1513,7 +1583,9 @@ public struct ChatTimelineView: View {
     }
     runtimeState.lastMeasuredVisibleRows = visibleRows
     runtimeState.lastMeasuredViewportHeight = viewportHeight
-    let currentRowIds = Set(rows.map(\.id))
+    refreshReadingAnchorCandidate()
+    applyReadingRestoreIfNeeded(with: proxy, source: "rowFrames")
+    let currentRowIds = Set(rows.map(\.uiID))
     let measuredFrames = visibleRows.reduce(into: [String: CGRect]()) { result, row in
       if currentRowIds.contains(row.id) {
         result[row.id] = row.frame
@@ -1604,7 +1676,7 @@ public struct ChatTimelineView: View {
     let isPositioned = isExplicitAnchorPositioned(nextFrame, target: target)
     if previousFrame != nextFrame || !isPositioned {
       NEChatSwiftUILogger.log(
-        "messageJump timeline frameEvaluated source=\(source) id=\(target.id) messageId=\(target.messageId) requestedAnchor=\(target.anchor.rawValue) effectiveAnchor=\(effectiveAnchor.rawValue) frame=\(nextFrame) viewportHeight=\(runtimeState.viewportHeight) visible=\(isVisible) positioned=\(isPositioned) initialApplied=\(runtimeState.appliedExplicitAnchorScrollTargetId == target.id) correctionCount=\(runtimeState.explicitAnchorCorrectionCount)"
+        "messageJump timeline frameEvaluated source=\(source) id=\(target.id) messageId=\(target.uiMessageID) requestedAnchor=\(target.anchor.rawValue) effectiveAnchor=\(effectiveAnchor.rawValue) frame=\(nextFrame) viewportHeight=\(runtimeState.viewportHeight) visible=\(isVisible) positioned=\(isPositioned) initialApplied=\(runtimeState.appliedExplicitAnchorScrollTargetId == target.id) correctionCount=\(runtimeState.explicitAnchorCorrectionCount)"
       )
     }
     guard runtimeState.appliedExplicitAnchorScrollTargetId == target.id else {
@@ -1616,7 +1688,7 @@ public struct ChatTimelineView: View {
       return
     }
     NEChatSwiftUILogger.log(
-      "messageJump timeline leaseHeld source=\(source) id=\(target.id) messageId=\(target.messageId) frame=\(nextFrame) viewportHeight=\(runtimeState.viewportHeight) correctionCount=\(runtimeState.explicitAnchorCorrectionCount)"
+      "messageJump timeline leaseHeld source=\(source) id=\(target.id) messageId=\(target.uiMessageID) frame=\(nextFrame) viewportHeight=\(runtimeState.viewportHeight) correctionCount=\(runtimeState.explicitAnchorCorrectionCount)"
     )
   }
 
@@ -1701,7 +1773,7 @@ public struct ChatTimelineView: View {
 
   private func notifyLatestRowVisibilityIfNeeded(_ measurement: TimelineLatestRowFrameMeasurement?) {
     guard isActive,
-          let latestRowId = rows.last?.id else {
+          let latestRowId = rows.last?.uiID else {
       return
     }
     let frame = measurement?.rowId == latestRowId ? measurement?.frame : nil
@@ -1825,7 +1897,7 @@ public struct ChatTimelineView: View {
       return
     }
     guard isActive,
-          keepsBottomPinned,
+          keepsBottomPinned || isBottomIntentActive,
           !rows.isEmpty else {
       return
     }
@@ -1838,14 +1910,23 @@ public struct ChatTimelineView: View {
     }
 
     if runtimeState.isAtBottomEdge(tolerance: Self.bottomVisibilityTolerance) {
-      if runtimeState.scheduledPinnedBottomScrollGeneration != nil {
-        cancelPinnedBottomScroll()
+      if keepsBottomPinned {
+        if runtimeState.scheduledPinnedBottomScrollGeneration != nil {
+          cancelPinnedBottomScroll()
+        }
+        return
       }
-      return
+      // Bottom intent: the clamp during a content collapse always looks "at the
+      // bottom". Never cancel here; fall through and schedule when nothing is in
+      // flight so the restore can still happen after the content rebuilds.
+      guard runtimeState.scheduledPinnedBottomScrollGeneration == nil else {
+        return
+      }
     }
     guard runtimeState.scheduledPinnedBottomScrollGeneration == nil else {
       return
     }
+    let intentRevision = bottomIntentRevision
 
     runtimeState.pinnedBottomScrollGeneration += 1
     let generation = runtimeState.pinnedBottomScrollGeneration
@@ -1914,7 +1995,7 @@ public struct ChatTimelineView: View {
             !isOlderPaginationSuspended,
             runtimeState.olderPaginationSuspensionGeneration == suspensionGeneration,
             isActive,
-            keepsBottomPinned,
+            keepsBottomPinned || isBottomIntentValid(capturedRevision: intentRevision),
             !rows.isEmpty else {
         return
       }
@@ -1932,7 +2013,7 @@ public struct ChatTimelineView: View {
               !isOlderPaginationSuspended,
               runtimeState.olderPaginationSuspensionGeneration == suspensionGeneration,
               isActive,
-              keepsBottomPinned,
+              keepsBottomPinned || isBottomIntentValid(capturedRevision: intentRevision),
               !rows.isEmpty else {
           return
         }
@@ -1941,14 +2022,405 @@ public struct ChatTimelineView: View {
     }
   }
 
+  // MARK: - Bottom intent (geometry-change bottom restoration)
+
+  private var isBottomIntentActive: Bool {
+    guard let deadline = bottomIntentDeadline else { return false }
+    return DispatchTime.now() < deadline
+  }
+
+  private var isUserInteractingLive: Bool {
+    if runtimeState.isDraggingTimeline || runtimeState.isTimelineDragGestureActive {
+      return true
+    }
+    guard let scrollView = runtimeState.resolvedScrollView() else { return false }
+    return scrollView.isTracking || scrollView.isDragging || scrollView.isDecelerating
+  }
+
+  private var bottomIntentExclusionsHold: Bool {
+    isActive
+      && !isMultiSelecting
+      && scrollTarget == nil
+      && scheduledScrollTargetId == nil
+      && !isPrependRestoreInProgress
+      && runtimeState.pendingPrependCompensation == nil
+      && runtimeState.scheduledPrependCompensationGeneration == nil
+      && pendingPrependRestoreTarget == nil
+  }
+
+  private func captureBottomIntentIfNeeded() {
+    guard runtimeState.isAtBottomEdge(tolerance: Self.bottomVisibilityTolerance),
+          !isUserInteractingLive,
+          bottomIntentExclusionsHold else {
+      return
+    }
+    let deadline = DispatchTime.now() + .milliseconds(2000)
+    let hasCascadeInFlight = runtimeState.scheduledPinnedBottomScrollGeneration != nil
+    if !hasCascadeInFlight {
+      bottomIntentRevision += 1
+    }
+    bottomIntentDeadline = deadline
+    NEChatSwiftUILogger.log(
+      "timeline diagnostic bottomIntent capture revision=\(bottomIntentRevision) inFlight=\(hasCascadeInFlight) scroll=\(runtimeState.scrollMetricsDescription())"
+    )
+  }
+
+  private func clearBottomIntent(reason: String) {
+    guard bottomIntentDeadline != nil else { return }
+    bottomIntentDeadline = nil
+    NEChatSwiftUILogger.log(
+      "timeline diagnostic bottomIntent clear reason=\(reason) revision=\(bottomIntentRevision)"
+    )
+  }
+
+  private func isBottomIntentValid(capturedRevision: Int) -> Bool {
+    guard capturedRevision == bottomIntentRevision,
+          let deadline = bottomIntentDeadline,
+          DispatchTime.now() < deadline else {
+      return false
+    }
+    return bottomIntentExclusionsHold && !isUserInteractingLive
+  }
+
+  // MARK: - Reading anchor (geometry-change reading position restoration)
+  //
+  // Mirrors ChatViewController.updateChatViewport. On a content-width change the
+  // Swift reference remembers the first visible row and its displacement from
+  // the viewport top, then restores that exact relative position once the reload
+  // and layout finish. SwiftUI cannot reload and measure synchronously, so the
+  // same transaction is expressed as a bounded sequence of correction passes
+  // driven by the real layout callbacks. The at-bottom case belongs to bottom
+  // intent; this branch owns history reading only.
+
+  private func captureReadingRestoreIfNeeded() {
+    if let rejection = readingRestoreCaptureRejection {
+      NEChatSwiftUILogger.log(
+        "timeline diagnostic readingRestore skipCapture reason=\(rejection) viewportH=\(runtimeState.viewportHeight) scroll=\(runtimeState.scrollMetricsDescription())"
+      )
+      return
+    }
+    // Prefer the freshest measurement; otherwise fall back to the anchor kept
+    // from the last settled layout, because the geometry change can recycle the
+    // measured rows before this callback runs.
+    let measured = measuredTopVisibleAnchor()
+    guard let anchorID = measured?.id ?? lastReadingAnchorID,
+          let displacement = measured?.frame.minY ?? lastReadingAnchorDisplacement,
+          rows.contains(where: { $0.uiID == anchorID }) else {
+      NEChatSwiftUILogger.log(
+        "timeline diagnostic readingRestore skipCapture reason=noMeasuredAnchor measuredRows=\(runtimeState.lastMeasuredVisibleRows.count) viewportH=\(runtimeState.viewportHeight) scroll=\(runtimeState.scrollMetricsDescription())"
+      )
+      return
+    }
+    readingRestoreGeneration += 1
+    let restore = TimelineReadingRestore(
+      anchorID: anchorID,
+      displacement: displacement,
+      deadline: DispatchTime.now() +
+        .milliseconds(Int(Self.readingRestoreWindow * 1000)),
+      generation: readingRestoreGeneration,
+      appliedCount: 0,
+      stableCount: 0,
+      observedContentSize: nil,
+      lastAppliedFrame: nil
+    )
+    readingRestore = restore
+    NEChatSwiftUILogger.log(
+      "timeline diagnostic readingRestore capture source=widthChange generation=\(restore.generation) anchor=\(anchorID) displacement=\(displacement) fresh=\(measured != nil) viewportH=\(runtimeState.viewportHeight) scroll=\(runtimeState.scrollMetricsDescription())"
+    )
+  }
+
+  private var readingRestoreCaptureRejection: String? {
+    if !isActive {
+      return "inactive"
+    }
+    if isUserInteractingLive {
+      return "userInteraction"
+    }
+    if isOlderPaginationSuspended {
+      return "paginationSuspended"
+    }
+    if isMultiSelecting {
+      return "multiSelect"
+    }
+    if scrollTarget != nil {
+      return "scrollTarget"
+    }
+    if scheduledScrollTargetId != nil {
+      return "scheduledTarget"
+    }
+    if isPrependRestoreInProgress {
+      return "prependRestore"
+    }
+    if runtimeState.pendingPrependCompensation != nil {
+      return "pendingPrependCompensation"
+    }
+    if pendingPrependRestoreTarget != nil {
+      return "pendingPrependTarget"
+    }
+    if isBottomIntentActive {
+      return "bottomIntent"
+    }
+    if runtimeState.isAtBottomEdge(tolerance: Self.bottomVisibilityTolerance) {
+      return "atBottom"
+    }
+    if runtimeState.isContentWithinViewport(tolerance: Self.readingRestoreTolerance) {
+      return "contentFitsViewport"
+    }
+    if rows.isEmpty {
+      return "noRows"
+    }
+    return nil
+  }
+
+  private func applyReadingRestoreIfNeeded(with proxy: ScrollViewProxy,
+                                           source: String) {
+    guard var restore = readingRestore, isActive else {
+      return
+    }
+    guard DispatchTime.now() < restore.deadline else {
+      finishReadingRestore(reason: "deadline", source: source)
+      return
+    }
+    guard !isUserInteractingLive else {
+      finishReadingRestore(reason: "userInteraction", source: source)
+      return
+    }
+    guard !isOlderPaginationSuspended else {
+      finishReadingRestore(reason: "paginationSuspended", source: source)
+      return
+    }
+    guard !isMultiSelecting else {
+      finishReadingRestore(reason: "multiSelect", source: source)
+      return
+    }
+    guard scrollTarget == nil,
+          scheduledScrollTargetId == nil,
+          !isPrependRestoreInProgress,
+          runtimeState.pendingPrependCompensation == nil,
+          pendingPrependRestoreTarget == nil else {
+      finishReadingRestore(reason: "competingTransaction", source: source)
+      return
+    }
+    guard let scrollView = runtimeState.resolvedScrollView(),
+          scrollView.bounds.height > 0 else {
+      return
+    }
+    let currentContentSize = scrollView.contentSize
+    if restore.observedContentSize != currentContentSize {
+      restore.observedContentSize = currentContentSize
+      restore.stableCount = 0
+      readingRestore = restore
+      NEChatSwiftUILogger.log(
+        "timeline diagnostic readingRestore settleWait source=\(source) generation=\(restore.generation) anchor=\(restore.anchorID) contentSize=\(currentContentSize) scroll=\(runtimeState.scrollMetricsDescription())"
+      )
+      scheduleReadingRestoreRecheck(generation: restore.generation, with: proxy)
+      return
+    }
+    guard let frame = measuredTimelineFrame(for: restore.anchorID) else {
+      // The anchored row has been recycled out of the lazy stack, so no frame is
+      // available to correct against. Re-materialize it once; the following
+      // layout pass supplies the frame for the residual displacement correction.
+      guard restore.appliedCount < Self.readingRestoreMaxCorrections else {
+        finishReadingRestore(reason: "exhausted", source: source)
+        return
+      }
+      restore.appliedCount += 1
+      restore.stableCount = 0
+      readingRestore = restore
+      NEChatSwiftUILogger.log(
+        "timeline diagnostic readingRestore rematerialize source=\(source) generation=\(restore.generation) anchor=\(restore.anchorID) attempt=\(restore.appliedCount) scroll=\(runtimeState.scrollMetricsDescription())"
+      )
+      // Deferred: the caller can be a layout/preference callback, and a proxy
+      // scroll must not run inside the layout that triggered it.
+      DispatchQueue.main.async {
+        guard readingRestore?.generation == restore.generation else {
+          return
+        }
+        proxy.scrollTo(restore.anchorID, anchor: .top)
+      }
+      scheduleReadingRestoreRecheck(generation: restore.generation, with: proxy)
+      return
+    }
+    let delta = frame.minY - restore.displacement
+    if abs(delta) <= Self.readingRestoreTolerance {
+      restore.stableCount += 1
+      if restore.stableCount >= Self.readingRestoreSettlePasses {
+        finishReadingRestore(reason: "settled", source: source)
+      } else {
+        readingRestore = restore
+        scheduleReadingRestoreRecheck(generation: restore.generation, with: proxy)
+      }
+      return
+    }
+    let minimumOffsetY = -scrollView.adjustedContentInset.top
+    let maximumOffsetY = max(
+      minimumOffsetY,
+      scrollView.contentSize.height -
+        scrollView.bounds.height +
+        scrollView.adjustedContentInset.bottom
+    )
+    let targetOffsetY = (scrollView.contentOffset.y + delta)
+      .clamped(to: minimumOffsetY ... maximumOffsetY)
+    let isAlreadyPlaced = abs(targetOffsetY - scrollView.contentOffset.y) <=
+      Self.readingRestoreTolerance
+    if let lastAppliedFrame = restore.lastAppliedFrame,
+       Self.readingRestoreFramesMatch(lastAppliedFrame, frame) {
+      // This exact measurement already produced a write. Wait for a fresh layout
+      // instead of applying the same delta again.
+      restore.stableCount = 0
+      readingRestore = restore
+      NEChatSwiftUILogger.log(
+        "timeline diagnostic readingRestore waitFreshMeasurement source=\(source) generation=\(restore.generation) anchor=\(restore.anchorID) frame=\(frame) delta=\(delta) applied=\(restore.appliedCount) scroll=\(runtimeState.scrollMetricsDescription())"
+      )
+      scheduleReadingRestoreRecheck(generation: restore.generation, with: proxy)
+      return
+    }
+    guard !isAlreadyPlaced else {
+      // The relayout is still collapsing content, so the clamp keeps the offset
+      // where it is. Keep the intent alive and let the next layout callback
+      // retry; the deadline, user interaction or a competing transaction ends it.
+      restore.stableCount = 0
+      readingRestore = restore
+      NEChatSwiftUILogger.log(
+        "timeline diagnostic readingRestore hold source=\(source) generation=\(restore.generation) anchor=\(restore.anchorID) displacement=\(restore.displacement) frame=\(frame) delta=\(delta) targetOffsetY=\(targetOffsetY) scroll=\(runtimeState.scrollMetricsDescription())"
+      )
+      scheduleReadingRestoreRecheck(generation: restore.generation, with: proxy)
+      return
+    }
+    guard restore.appliedCount < Self.readingRestoreMaxCorrections else {
+      finishReadingRestore(reason: "exhausted", source: source)
+      return
+    }
+    restore.appliedCount += 1
+    restore.stableCount = 0
+    restore.lastAppliedFrame = frame
+    readingRestore = restore
+    NEChatSwiftUILogger.log(
+      "timeline diagnostic readingRestore apply source=\(source) generation=\(restore.generation) anchor=\(restore.anchorID) displacement=\(restore.displacement) frame=\(frame) delta=\(delta) applied=\(restore.appliedCount) targetOffsetY=\(targetOffsetY) scroll=\(runtimeState.scrollMetricsDescription())"
+    )
+    // Deferred: this path runs from layout/preference callbacks, where a
+    // synchronous offset write can be reverted by the ongoing layout pass.
+    DispatchQueue.main.async {
+      guard readingRestore?.generation == restore.generation,
+            abs(scrollView.contentOffset.y - targetOffsetY) > Self.readingRestoreTolerance else {
+        return
+      }
+      UIView.performWithoutAnimation {
+        scrollView.setContentOffset(
+          CGPoint(x: scrollView.contentOffset.x, y: targetOffsetY),
+          animated: false
+        )
+      }
+      if abs(scrollView.contentOffset.y - targetOffsetY) > Self.readingRestoreTolerance {
+        NEChatSwiftUILogger.log(
+          "timeline diagnostic readingRestore writeNotApplied generation=\(restore.generation) requested=\(targetOffsetY) actual=\(scrollView.contentOffset.y)"
+        )
+      }
+    }
+    scheduleReadingRestoreRecheck(generation: restore.generation, with: proxy)
+  }
+
+  private static func readingRestoreFramesMatch(_ lhs: CGRect, _ rhs: CGRect) -> Bool {
+    abs(lhs.minY - rhs.minY) <= readingRestoreTolerance
+      && abs(lhs.height - rhs.height) <= readingRestoreTolerance
+      && abs(lhs.width - rhs.width) <= readingRestoreTolerance
+  }
+
+  private func scheduleReadingRestoreRecheck(generation: Int,
+                                             with proxy: ScrollViewProxy) {
+    DispatchQueue.main.asyncAfter(deadline: .now() + Self.readingRestoreRecheckDelay) {
+      guard readingRestore?.generation == generation else {
+        return
+      }
+      applyReadingRestoreIfNeeded(with: proxy, source: "recheck")
+    }
+  }
+
+  private func finishReadingRestore(reason: String, source: String) {
+    guard let restore = readingRestore else {
+      return
+    }
+    readingRestore = nil
+    NEChatSwiftUILogger.log(
+      "timeline diagnostic readingRestore finish reason=\(reason) source=\(source) generation=\(restore.generation) anchor=\(restore.anchorID) displacement=\(restore.displacement) applied=\(restore.appliedCount) scroll=\(runtimeState.scrollMetricsDescription())"
+    )
+  }
+
+  /// Keeps the reading anchor of the last settled layout so a geometry change
+  /// can still be restored after the measured rows have been recycled.
+  private func refreshReadingAnchorCandidate() {
+    guard isActive,
+          !isUserInteractingLive,
+          !isOlderPaginationSuspended,
+          scrollTarget == nil,
+          scheduledScrollTargetId == nil,
+          !isPrependRestoreInProgress,
+          !isBottomIntentActive,
+          !runtimeState.isAtBottomEdge(tolerance: Self.bottomVisibilityTolerance),
+          !runtimeState.isContentWithinViewport(tolerance: Self.readingRestoreTolerance),
+          !rows.isEmpty,
+          let anchor = measuredTopVisibleAnchor() else {
+      return
+    }
+    lastReadingAnchorID = anchor.id
+    lastReadingAnchorDisplacement = anchor.frame.minY
+  }
+
+  /// Topmost row of the last measured layout. Deliberately derived from the
+  /// measured rows instead of `visibleRowIds`, which can already be pruned when
+  /// the geometry change recycles rows.
+  private func measuredTopVisibleAnchor() -> (id: String, frame: CGRect)? {
+    let viewportHeight = runtimeState.lastMeasuredViewportHeight > 0
+      ? runtimeState.lastMeasuredViewportHeight
+      : runtimeState.viewportHeight
+    let candidates = runtimeState.lastMeasuredVisibleRows.compactMap {
+      row -> (index: Int, id: String, frame: CGRect)? in
+      let frame = row.frame
+      guard !frame.isNull,
+            !frame.isInfinite,
+            frame.minY.isFinite,
+            frame.height.isFinite,
+            frame.maxY > 0,
+            frame.minY < viewportHeight else {
+        return nil
+      }
+      let index = runtimeState.rowIndex(for: row.id) ?? Int.max
+      return (index, row.id, frame)
+    }
+    guard let top = candidates.min(by: { $0.index < $1.index }) else {
+      return nil
+    }
+    return (top.id, top.frame)
+  }
+
+  private func measuredTimelineFrame(for rowID: String) -> CGRect? {
+    guard let row = runtimeState.lastMeasuredVisibleRows.first(where: { $0.id == rowID }) else {
+      return nil
+    }
+    let frame = row.frame
+    guard !frame.isNull,
+          !frame.isInfinite,
+          frame.minY.isFinite,
+          frame.height.isFinite else {
+      return nil
+    }
+    return frame
+  }
+
   private func cancelPinnedBottomScroll() {
     runtimeState.pinnedBottomScrollGeneration += 1
     runtimeState.scheduledPinnedBottomScrollGeneration = nil
   }
 
   private func deactivateTimelinePresentation() {
+    runtimeState.scrollInteractionSignalled = false
     cancelPinnedBottomScroll()
     cancelPendingBottomFrameUpdate()
+    readingRestore = nil
+    // The last reading anchor is intentionally kept: a posture change can tear
+    // the measured rows down before the width callback runs, and the capture is
+    // still required to restore the position. The anchor is validated against
+    // the current rows at capture time instead of being dropped here.
     runtimeState.visibleRowsNotificationGeneration += 1
     runtimeState.hasPendingVisibleRowsNotification = false
     runtimeState.lastNotifiedVisibleRowIds.removeAll()
@@ -1968,7 +2440,7 @@ public struct ChatTimelineView: View {
   }
 
   private func reportAllRowsVisibleWhenContentFits() {
-    let visibleRowIds = Set(rows.map(\.id))
+    let visibleRowIds = Set(rows.map(\.uiID))
     guard runtimeState.visibleRowIds != visibleRowIds ||
       runtimeState.lastNotifiedVisibleRowIds != visibleRowIds else {
       return
@@ -2028,14 +2500,14 @@ public struct ChatTimelineView: View {
     }
     runtimeState.presentedScrollTargetSequence = sequence
     runtimeState.presentedScrollTargetId = scrollTarget.id
-    runtimeState.presentedScrollTargetMessageId = scrollTarget.messageId
+    runtimeState.presentedScrollTargetMessageId = scrollTarget.uiMessageID
     runtimeState.presentedScrollTargetAnchor = scrollTarget.anchor
     runtimeState.presentedScrollTargetReason = scrollTarget.reason
     runtimeState.presentedScrollTargetScopeId = scrollTarget.scopeId
   }
 
   private func pruneVisibleRowsToCurrentRows(with proxy: ScrollViewProxy) {
-    let currentRowIds = Set(rows.map(\.id))
+    let currentRowIds = Set(rows.map(\.uiID))
     let nextVisibleRowIds = runtimeState.visibleRowIds.intersection(currentRowIds)
     guard nextVisibleRowIds != runtimeState.visibleRowIds else {
       return
@@ -2084,31 +2556,48 @@ public struct ChatTimelineView: View {
     let visibleRowIds = runtimeState.visibleRowIds
     if runtimeState.lastNotifiedVisibleRowIds != visibleRowIds {
       runtimeState.lastNotifiedVisibleRowIds = visibleRowIds
-      onVisibleRowsChange(visibleRowIds)
+      emitPresentationEvent(.visibleRows(visibleRowIds))
     }
 
     let nextAnchorId = runtimeState.visibleTopMessageId()
     runtimeState.visibleAnchorId = nextAnchorId
     if runtimeState.lastNotifiedVisibleAnchorId != nextAnchorId {
       runtimeState.lastNotifiedVisibleAnchorId = nextAnchorId
-      onVisibleAnchorChange(nextAnchorId)
+      emitPresentationEvent(.visibleAnchor(nextAnchorId))
     }
 
   }
 
+  /// UIKit's tap slop: a floating overlay receives the touch-down too, and a tap
+  /// jitters a few points. Only movement beyond this counts as a user scroll.
+  private static func isScrollInteractionTranslation(_ translation: CGSize) -> Bool {
+    max(abs(translation.width), abs(translation.height)) >= 8
+  }
+
   private func handleTimelineDragChanged(from startLocation: CGPoint,
+                                         translation: CGSize = .zero,
                                          with proxy: ScrollViewProxy) {
     guard operationMenu == nil else {
+      clearBottomIntent(reason: "dragMenuOpen")
       return
     }
     syncPresentedScrollTarget()
     let startsNewDrag = !runtimeState.isTimelineDragGestureActive
-    logTimelineSmoothness("dragChanged startsNewDrag=\(startsNewDrag)")
-    runtimeState.usesFastInitialBottomPin = false
-    cancelScheduledScrollForUserInteraction()
-    cancelPinnedBottomScroll()
-    if !hasUserScrolled {
-      hasUserScrolled = true
+    logTimelineSmoothness(
+      "dragChanged startsNewDrag=\(startsNewDrag) translation=\(Int(translation.width)),\(Int(translation.height))"
+    )
+    if !runtimeState.scrollInteractionSignalled,
+       Self.isScrollInteractionTranslation(translation) {
+      runtimeState.scrollInteractionSignalled = true
+      runtimeState.usesFastInitialBottomPin = false
+      cancelScheduledScrollForUserInteraction()
+      cancelPinnedBottomScroll()
+      clearBottomIntent(reason: "drag")
+      finishReadingRestore(reason: "drag", source: "dragChanged")
+      if !hasUserScrolled {
+        hasUserScrolled = true
+      }
+      onScrollInteraction()
     }
     if startsNewDrag {
       runtimeState.isTimelineDragGestureActive = true
@@ -2122,7 +2611,6 @@ public struct ChatTimelineView: View {
         suppressLoadOlderRetryUntilUserScroll = false
         runtimeState.lastLoadOlderDecisionSignature = ""
       }
-      onScrollInteraction()
     }
     updateLatestMessageVisibilityIfNeeded()
     runtimeState.rebuildRowOrderIfNeeded(rows: rows)
@@ -2138,6 +2626,7 @@ public struct ChatTimelineView: View {
 
   private func handleTimelineDragEnded() {
     runtimeState.isTimelineDragGestureActive = false
+    runtimeState.scrollInteractionSignalled = false
     let generation = runtimeState.dragInteractionGeneration
     logTimelineSmoothness("dragEnded generation=\(generation)")
     if isOlderPaginationSuspended {
@@ -2163,8 +2652,9 @@ public struct ChatTimelineView: View {
     guard let target else {
       return
     }
+    finishReadingRestore(reason: "scrollTarget", source: "consume")
     NEChatSwiftUILogger.log(
-      "timeline diagnostic consumeStart id=\(target.id) ageMs=\(target.ageMilliseconds) messageId=\(target.messageId) reason=\(target.reason.rawValue) anchor=\(target.anchor.rawValue) animated=\(target.animated) rows=\(rows.count) first=\(rows.first?.id ?? "nil") last=\(rows.last?.id ?? "nil") scheduled=\(scheduledScrollTargetId ?? "nil") scheduledReason=\(scheduledScrollTargetReason?.rawValue ?? "nil") consumed=\(runtimeState.hasConsumedScrollTarget(target.id)) scroll=\(runtimeState.scrollMetricsDescription())"
+      "timeline diagnostic consumeStart id=\(target.id) ageMs=\(target.ageMilliseconds) messageId=\(target.uiMessageID) reason=\(target.reason.rawValue) anchor=\(target.anchor.rawValue) animated=\(target.animated) rows=\(rows.count) first=\(rows.first?.uiID ?? "nil") last=\(rows.last?.uiID ?? "nil") scheduled=\(scheduledScrollTargetId ?? "nil") scheduledReason=\(scheduledScrollTargetReason?.rawValue ?? "nil") consumed=\(runtimeState.hasConsumedScrollTarget(target.id)) scroll=\(runtimeState.scrollMetricsDescription())"
     )
     if target.reason == .prependRestore,
        isOlderPaginationSuspended {
@@ -2196,9 +2686,9 @@ public struct ChatTimelineView: View {
       runtimeState.markScrollTargetConsumed(target.id)
       return
     }
-    guard rows.contains(where: { $0.id == target.messageId }) else {
+    guard rows.contains(where: { $0.uiID == target.uiMessageID }) else {
       NEChatSwiftUILogger.log(
-        "timeline diagnostic consumeMissingRow id=\(target.id) messageId=\(target.messageId) reason=\(target.reason.rawValue) rows=\(rows.count) first=\(rows.first?.id ?? "nil") last=\(rows.last?.id ?? "nil")"
+        "timeline diagnostic consumeMissingRow id=\(target.id) messageId=\(target.uiMessageID) reason=\(target.reason.rawValue) rows=\(rows.count) first=\(rows.first?.uiID ?? "nil") last=\(rows.last?.uiID ?? "nil")"
       )
       consumeMissingPrependRestoreTargetIfNeeded(target)
       return
@@ -2225,7 +2715,7 @@ public struct ChatTimelineView: View {
       runtimeState.jumpToLatestGeneration += 1
     }
     NEChatSwiftUILogger.log(
-      "timeline diagnostic consumeScheduled id=\(target.id) ageMs=\(target.ageMilliseconds) reason=\(target.reason.rawValue) messageId=\(target.messageId) anchor=\(target.anchor.rawValue) scroll=\(runtimeState.scrollMetricsDescription())"
+      "timeline diagnostic consumeScheduled id=\(target.id) ageMs=\(target.ageMilliseconds) reason=\(target.reason.rawValue) messageId=\(target.uiMessageID) anchor=\(target.anchor.rawValue) scroll=\(runtimeState.scrollMetricsDescription())"
     )
     if isInitialLatestBottomTarget(target) {
       prepareForPriorityBottomScroll()
@@ -2258,13 +2748,14 @@ public struct ChatTimelineView: View {
 
     if target.anchor != .bottom {
       cancelPinnedBottomScroll()
+      clearBottomIntent(reason: "nonBottomTarget")
     }
 
     if target.reason == .explicitAnchor {
       updateBottomVisibilityIfNeeded(isVisible: false, forceNotify: true)
       if runtimeState.explicitAnchorFrame == nil {
         NEChatSwiftUILogger.log(
-          "messageJump timeline registrationPending id=\(target.id) messageId=\(target.messageId) rows=\(rows.count) viewportHeight=\(runtimeState.viewportHeight) action=scrollTo"
+          "messageJump timeline registrationPending id=\(target.id) messageId=\(target.uiMessageID) rows=\(rows.count) viewportHeight=\(runtimeState.viewportHeight) action=scrollTo"
         )
       }
       performExplicitAnchorScroll(to: target, with: proxy)
@@ -2349,7 +2840,7 @@ public struct ChatTimelineView: View {
       logSkippedScheduledPrependRestore(target, source: source)
       return true
     }
-    guard rows.contains(where: { $0.id == target.messageId }) else {
+    guard rows.contains(where: { $0.uiID == target.uiMessageID }) else {
       consumeMissingPrependRestoreTargetIfNeeded(target)
       return true
     }
@@ -2381,7 +2872,7 @@ public struct ChatTimelineView: View {
     guard !isOlderPaginationSuspended,
           scheduledScrollTargetId == target.id,
           scheduledScrollTargetReason == .prependRestore,
-          runtimeState.visibleTopMessageId() == target.messageId else {
+          runtimeState.visibleTopMessageId() == target.uiMessageID else {
       return false
     }
     NEChatSwiftUILogger.log(
@@ -2408,7 +2899,7 @@ public struct ChatTimelineView: View {
   private func applyImmediateBottomJump(to target: ChatTimelineScrollTarget,
                                         with proxy: ScrollViewProxy) {
     NEChatSwiftUILogger.log(
-      "timeline diagnostic jumpToLatestApply id=\(target.id) ageMs=\(target.ageMilliseconds) messageId=\(target.messageId) scrollBefore=\(runtimeState.scrollMetricsDescription())"
+      "timeline diagnostic jumpToLatestApply id=\(target.id) ageMs=\(target.ageMilliseconds) messageId=\(target.uiMessageID) scrollBefore=\(runtimeState.scrollMetricsDescription())"
     )
     scroll(to: target, with: proxy, animated: false)
     scrollToBottomEdgeIfPossible(animated: false)
@@ -2424,9 +2915,9 @@ public struct ChatTimelineView: View {
       DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
         guard runtimeState.jumpToLatestGeneration == generation,
               scheduledScrollTargetId == target.id,
-              rows.last?.id == target.messageId else {
+              rows.last?.uiID == target.uiMessageID else {
           NEChatSwiftUILogger.log(
-            "timeline diagnostic jumpToLatestRetrySkip id=\(target.id) generation=\(generation) currentGeneration=\(runtimeState.jumpToLatestGeneration) last=\(rows.last?.id ?? "nil")"
+            "timeline diagnostic jumpToLatestRetrySkip id=\(target.id) generation=\(generation) currentGeneration=\(runtimeState.jumpToLatestGeneration) last=\(rows.last?.uiID ?? "nil")"
           )
           return
         }
@@ -2486,7 +2977,8 @@ public struct ChatTimelineView: View {
   }
 
   private var hasPendingTimelineContentSizeWork: Bool {
-    if keepsBottomPinned ||
+    if keepsBottomPinned || isBottomIntentActive ||
+      readingRestore != nil ||
       immediateBottomProbeTarget != nil ||
       runtimeState.pendingPrependCompensation != nil ||
       runtimeState.scheduledPrependCompensationGeneration != nil ||
@@ -2534,7 +3026,7 @@ public struct ChatTimelineView: View {
       return
     }
     pendingPrependRestoreTarget = target
-    pendingPrependRestoreInitialFirstRowId = rows.first?.id
+    pendingPrependRestoreInitialFirstRowId = rows.first?.uiID
     pendingPrependRestoreInitialRowCount = rows.count
     pendingPrependRestoreObservedRowsChange = false
   }
@@ -2543,7 +3035,7 @@ public struct ChatTimelineView: View {
     guard pendingPrependRestoreTarget != nil else {
       return
     }
-    guard rows.first?.id != pendingPrependRestoreInitialFirstRowId ||
+    guard rows.first?.uiID != pendingPrependRestoreInitialFirstRowId ||
       rows.count != pendingPrependRestoreInitialRowCount else {
       return
     }
@@ -2575,7 +3067,7 @@ public struct ChatTimelineView: View {
               runtimeState.olderPaginationSuspensionGeneration == suspensionGeneration,
               runtimeState.prependRestoreGeneration == generation,
               scheduledScrollTargetId == target.id,
-              rows.contains(where: { $0.id == target.messageId }) else {
+              rows.contains(where: { $0.uiID == target.uiMessageID }) else {
           NEChatSwiftUILogger.log(
             "offlineHistory prependRestoreRetryIgnored conversationId=\(diagnosticConversationId) target=\(target.id) source=\(source) generation=\(generation) currentGeneration=\(runtimeState.prependRestoreGeneration) suspensionGen=\(suspensionGeneration) currentSuspensionGen=\(runtimeState.olderPaginationSuspensionGeneration) suspended=\(isOlderPaginationSuspended) scroll=\(runtimeState.scrollMetricsDescription())"
           )
@@ -2659,7 +3151,7 @@ public struct ChatTimelineView: View {
       frame: frame
     )
     NEChatSwiftUILogger.log(
-      "messageJump timeline apply phase=initial id=\(target.id) messageId=\(target.messageId) requestedAnchor=\(target.anchor.rawValue) effectiveAnchor=\(effectiveAnchor.rawValue) frame=\(frame?.debugDescription ?? "nil") viewportHeight=\(runtimeState.viewportHeight)"
+      "messageJump timeline apply phase=initial id=\(target.id) messageId=\(target.uiMessageID) requestedAnchor=\(target.anchor.rawValue) effectiveAnchor=\(effectiveAnchor.rawValue) frame=\(frame?.debugDescription ?? "nil") viewportHeight=\(runtimeState.viewportHeight)"
     )
     runtimeState.appliedExplicitAnchorScrollTargetId = target.id
     scroll(to: target, with: proxy, animated: false)
@@ -2686,14 +3178,14 @@ public struct ChatTimelineView: View {
             scrollView: scrollView
           ) else {
       NEChatSwiftUILogger.log(
-        "messageJump timeline apply phase=correctionProxy id=\(target.id) messageId=\(target.messageId) count=\(runtimeState.explicitAnchorCorrectionCount) requestedAnchor=\(target.anchor.rawValue) effectiveAnchor=\(effectiveAnchor.rawValue) frame=\(frame) viewportHeight=\(runtimeState.viewportHeight)"
+        "messageJump timeline apply phase=correctionProxy id=\(target.id) messageId=\(target.uiMessageID) count=\(runtimeState.explicitAnchorCorrectionCount) requestedAnchor=\(target.anchor.rawValue) effectiveAnchor=\(effectiveAnchor.rawValue) frame=\(frame) viewportHeight=\(runtimeState.viewportHeight)"
       )
       scroll(to: target, with: proxy, animated: false)
       return
     }
     let currentOffsetY = scrollView.contentOffset.y
     NEChatSwiftUILogger.log(
-      "messageJump timeline apply phase=correctionOffset id=\(target.id) messageId=\(target.messageId) count=\(runtimeState.explicitAnchorCorrectionCount) requestedAnchor=\(target.anchor.rawValue) effectiveAnchor=\(effectiveAnchor.rawValue) frame=\(frame) viewportHeight=\(runtimeState.viewportHeight) currentOffsetY=\(currentOffsetY) targetOffsetY=\(targetOffsetY)"
+      "messageJump timeline apply phase=correctionOffset id=\(target.id) messageId=\(target.uiMessageID) count=\(runtimeState.explicitAnchorCorrectionCount) requestedAnchor=\(target.anchor.rawValue) effectiveAnchor=\(effectiveAnchor.rawValue) frame=\(frame) viewportHeight=\(runtimeState.viewportHeight) currentOffsetY=\(currentOffsetY) targetOffsetY=\(targetOffsetY)"
     )
     UIView.performWithoutAnimation {
       scrollView.setContentOffset(
@@ -2834,7 +3326,7 @@ public struct ChatTimelineView: View {
           let target = target ?? pendingPrependRestoreTarget,
           target.reason == .prependRestore,
           !runtimeState.hasConsumedScrollTarget(target.id),
-          rows.contains(where: { $0.id == target.messageId }) else {
+          rows.contains(where: { $0.uiID == target.uiMessageID }) else {
       return
     }
     if scheduledScrollTargetId == target.id {
@@ -2874,14 +3366,21 @@ public struct ChatTimelineView: View {
   }
 
   private func finishScrollTarget(to target: ChatTimelineScrollTarget) {
+    // A delayed completion must never clear a newer target's schedule.
+    guard scheduledScrollTargetId == target.id else {
+      NEChatSwiftUILogger.log(
+        "timeline diagnostic finishTarget ignored reason=staleSchedule id=\(target.id) scheduled=\(scheduledScrollTargetId ?? "nil")"
+      )
+      return
+    }
     if target.reason == .explicitAnchor {
       let frame = currentExplicitAnchorFrame(for: target)
       NEChatSwiftUILogger.log(
-        "messageJump timeline finish id=\(target.id) messageId=\(target.messageId) effectiveAnchor=\(resolvedExplicitAnchor(for: target, frame: frame).rawValue) frame=\(frame?.debugDescription ?? "nil") viewportHeight=\(runtimeState.viewportHeight) positioned=\(frame.map { isExplicitAnchorPositioned($0, target: target) } ?? false) initialApplied=\(runtimeState.appliedExplicitAnchorScrollTargetId == target.id) correctionApplied=\(runtimeState.correctedExplicitAnchorScrollTargetId == target.id)"
+        "messageJump timeline finish id=\(target.id) messageId=\(target.uiMessageID) effectiveAnchor=\(resolvedExplicitAnchor(for: target, frame: frame).rawValue) frame=\(frame?.debugDescription ?? "nil") viewportHeight=\(runtimeState.viewportHeight) positioned=\(frame.map { isExplicitAnchorPositioned($0, target: target) } ?? false) initialApplied=\(runtimeState.appliedExplicitAnchorScrollTargetId == target.id) correctionApplied=\(runtimeState.correctedExplicitAnchorScrollTargetId == target.id)"
       )
     }
     NEChatSwiftUILogger.log(
-      "timeline diagnostic finishTarget id=\(target.id) reason=\(target.reason.rawValue) messageId=\(target.messageId) scheduled=\(scheduledScrollTargetId ?? "nil") scroll=\(runtimeState.scrollMetricsDescription())"
+      "timeline diagnostic finishTarget id=\(target.id) reason=\(target.reason.rawValue) messageId=\(target.uiMessageID) scheduled=\(scheduledScrollTargetId ?? "nil") scroll=\(runtimeState.scrollMetricsDescription())"
     )
     if target.reason == .explicitAnchor {
       runtimeState.explicitAnchorFrame = nil
@@ -2930,9 +3429,9 @@ public struct ChatTimelineView: View {
                       animated: Bool) {
     let targetId = scrollProxyTargetId(for: target)
     guard targetId == Self.timelineBottomAnchorId ||
-      rows.contains(where: { $0.id == targetId }) else {
+      rows.contains(where: { $0.uiID == targetId }) else {
       NEChatSwiftUILogger.log(
-        "timeline diagnostic scrollProxy skipMissingTarget id=\(target.id) proxyTarget=\(targetId) messageId=\(target.messageId) reason=\(target.reason.rawValue) rows=\(rows.count) first=\(rows.first?.id ?? "nil") last=\(rows.last?.id ?? "nil")"
+        "timeline diagnostic scrollProxy skipMissingTarget id=\(target.id) proxyTarget=\(targetId) messageId=\(target.uiMessageID) reason=\(target.reason.rawValue) rows=\(rows.count) first=\(rows.first?.uiID ?? "nil") last=\(rows.last?.uiID ?? "nil")"
       )
       return
     }
@@ -2941,7 +3440,7 @@ public struct ChatTimelineView: View {
       frame: target.reason == .explicitAnchor ? currentExplicitAnchorFrame(for: target) : nil
     )
     NEChatSwiftUILogger.log(
-      "timeline diagnostic scrollProxy id=\(target.id) proxyTarget=\(targetId) messageId=\(target.messageId) requestedAnchor=\(target.anchor.rawValue) effectiveAnchor=\(effectiveAnchor.rawValue) reason=\(target.reason.rawValue) animated=\(animated) scrollBefore=\(runtimeState.scrollMetricsDescription())"
+      "timeline diagnostic scrollProxy id=\(target.id) proxyTarget=\(targetId) messageId=\(target.uiMessageID) requestedAnchor=\(target.anchor.rawValue) effectiveAnchor=\(effectiveAnchor.rawValue) reason=\(target.reason.rawValue) animated=\(animated) scrollBefore=\(runtimeState.scrollMetricsDescription())"
     )
     let scrollAction = {
       proxy.scrollTo(targetId, anchor: effectiveAnchor.unitPoint)
@@ -2959,7 +3458,7 @@ public struct ChatTimelineView: View {
   }
 
   private func isLatestBottomTarget(_ target: ChatTimelineScrollTarget) -> Bool {
-    target.anchor == .bottom && target.messageId == rows.last?.id
+    target.anchor == .bottom && target.uiMessageID == rows.last?.uiID
   }
 
   private func isInitialLatestBottomTarget(_ target: ChatTimelineScrollTarget) -> Bool {
@@ -2986,7 +3485,7 @@ public struct ChatTimelineView: View {
     if isLatestBottomTarget(target) {
       return Self.timelineBottomAnchorId
     }
-    return target.messageId
+    return target.uiMessageID
   }
 
   private var isLoadOlderRetryRegionVisible: Bool {
@@ -3166,7 +3665,7 @@ public struct ChatTimelineView: View {
       "source=\(source)",
       "trigger=\(triggerId ?? "nil")",
       "rows=\(rows.count)",
-      "first=\(rows.first?.id ?? "nil")",
+      "first=\(rows.first?.uiID ?? "nil")",
       "visibleTop=\(visibleTopId ?? "nil")",
       "visibleTopIndex=\(visibleTopIndex.map(String.init) ?? "nil")",
       "topProbe=\(runtimeState.isTopLoadProbeVisible)",
@@ -3200,8 +3699,8 @@ public struct ChatTimelineView: View {
     let signature = [
       "event=\(event)",
       "rows=\(rows.count)",
-      "first=\(rows.first?.id ?? "nil")",
-      "last=\(rows.last?.id ?? "nil")",
+      "first=\(rows.first?.uiID ?? "nil")",
+      "last=\(rows.last?.uiID ?? "nil")",
       "visibleTop=\(visibleTopId ?? "nil")",
       "visibleTopIndex=\(visibleTopIndex.map(String.init) ?? "nil")",
       "visibleCount=\(runtimeState.visibleRowIds.count)",
@@ -3313,6 +3812,11 @@ public struct ChatTimelineView: View {
   private static let loadOlderPrependCooldown: TimeInterval = 0.45
   private static let loadOlderGestureThrottleInterval: TimeInterval = 0.75
   private static let explicitAnchorPositionTolerance: CGFloat = 1
+  private static let readingRestoreTolerance: CGFloat = 1
+  private static let readingRestoreSettlePasses = 2
+  private static let readingRestoreMaxCorrections = 24
+  private static let readingRestoreWindow: TimeInterval = 2
+  private static let readingRestoreRecheckDelay: TimeInterval = 0.05
   private static let oversizedAITextLengthThreshold = 2_000
   private static let bottomVisibilityTolerance: CGFloat = 2
   private static let scrollInertiaCooldown: TimeInterval = 0.35
@@ -3454,20 +3958,23 @@ public struct ChatTimelineView: View {
 
   private func operationMenuPosition(for menu: OperationMenuState,
                                      in containerSize: CGSize) -> CGPoint {
-    let menuSize = MessageOperationMenu.preferredSize(itemCount: menu.descriptors.count)
-    let rowFrame = rowFrames[menu.messageId]
-      ?? runtimeState.lastMeasuredVisibleRows.first(where: { $0.id == menu.messageId })?.frame
+    let menuSize = MessageOperationMenu.preferredSize(menu: menu)
+    let rowFrame = rowFrames[menu.uiMessageID]
+      ?? runtimeState.lastMeasuredVisibleRows.first(where: { $0.id == menu.uiMessageID })?.frame
       ?? CGRect(
         x: 56,
         y: max(0, containerSize.height - menuSize.height - 24),
         width: max(0, containerSize.width - 112),
         height: 56
       )
-    let direction = rows.first(where: { $0.id == menu.messageId })?.direction ?? .incoming
+    let direction = rows.first(where: { $0.uiID == menu.uiMessageID })?.direction ?? .incoming
 
     let horizontalMargin: CGFloat = 8
-    let leftAlignedX = 56 + menuSize.width / 2
-    let rightAlignedX = containerSize.width - 56 - menuSize.width / 2
+    // UIKit positions the operation surface against the screen edge (8pt),
+    // while the message row itself starts after the avatar slot. Keeping the
+    // same edge anchor prevents SwiftUI menus from drifting 48pt inward.
+    let leftAlignedX = horizontalMargin + menuSize.width / 2
+    let rightAlignedX = containerSize.width - horizontalMargin - menuSize.width / 2
     let rawX: CGFloat
     switch direction {
     case .outgoing:
@@ -3478,7 +3985,11 @@ public struct ChatTimelineView: View {
       rawX = leftAlignedX
     }
 
-    let verticalGap: CGFloat = 4
+    // Text messages keep a native selection active while the menu is open; the
+    // system draws its start/end handles above the app, slightly outside the
+    // text bounds. Keep the menu clear of those handles instead of letting the
+    // menu sit on top of them.
+    let verticalGap: CGFloat = operationMenuTargetsSelectableText ? 20 : 4
     let minimumCenterY = horizontalMargin + menuSize.height / 2
     let maximumCenterY = max(
       minimumCenterY,
@@ -3544,6 +4055,26 @@ private struct TimelineLatestRowFrameMeasurement: Equatable {
   var rowId: String
   var frame: CGRect
   var measurementGeneration: Int
+}
+
+/// One width-change reading transaction: keep `anchorID` at `displacement`
+/// points from the viewport top until the relayout stops moving it.
+private struct TimelineReadingRestore: Equatable {
+  var anchorID: String
+  var displacement: CGFloat
+  var deadline: DispatchTime
+  var generation: Int
+  var appliedCount: Int
+  var stableCount: Int
+  /// Content size of the previous attempt. A correction is only applied once two
+  /// consecutive observations agree, so a relayout still reflowing content is
+  /// never chased with half-updated geometry.
+  var observedContentSize: CGSize?
+  /// Frame the last correction was computed from. The same measurement must not
+  /// be corrected twice: our own offset write does not necessarily trigger a new
+  /// SwiftUI layout pass, so re-computing the same delta would walk the list away
+  /// from the target instead of converging.
+  var lastAppliedFrame: CGRect?
 }
 
 private struct TimelineExplicitAnchorFramePreferenceKey: PreferenceKey {
@@ -3627,6 +4158,9 @@ private final class TimelineRuntimeState: ObservableObject {
   var loadOlderGestureGeneration = 0
   var lastLoadOlderRequestDragGeneration: Int?
   var isTimelineDragGestureActive = false
+  /// Latched once the current gesture actually moved the timeline far enough
+  /// to count as a user scroll; a tap on a floating overlay must not set it.
+  var scrollInteractionSignalled = false
   var isDraggingTimeline = false
   var isTopLoadProbeVisible = false
   var requiresTopExitBeforeNextLoadOlder = false
@@ -3654,13 +4188,13 @@ private final class TimelineRuntimeState: ObservableObject {
   }
 
   func rebuildRowOrderIfNeeded(rows: [MessageRowState]) {
-    let signature = "\(rows.count):\(rows.first?.id ?? ""):\(rows.last?.id ?? "")"
+    let signature = "\(rows.count):\(rows.first?.uiID ?? ""):\(rows.last?.uiID ?? "")"
     guard rowsSignature != signature else {
       return
     }
     rowsSignature = signature
     rowOrderById = rows.enumerated().reduce(into: [String: Int]()) { result, item in
-      result[item.element.id] = item.offset
+      result[item.element.uiID] = item.offset
     }
   }
 
@@ -3769,12 +4303,11 @@ private final class TimelineRuntimeState: ObservableObject {
           let window = probeView.window else {
       return nil
     }
-    guard let anchorScrollView = probeView.enclosingScrollView(),
-          !(anchorScrollView is UITextView),
-          anchorScrollView.window === window else {
+    guard let anchorScrollView = probeView.ownedTimelineScrollView(),
+          let timelineScrollView = resolvedScrollView(),
+          anchorScrollView === timelineScrollView else {
       return nil
     }
-    scrollView = anchorScrollView
     let probeFrameInWindow = probeView.convert(probeView.bounds, to: window)
     let viewportFrameInWindow = anchorScrollView.convert(anchorScrollView.bounds, to: window)
     let frameValues = [
@@ -3797,36 +4330,11 @@ private final class TimelineRuntimeState: ObservableObject {
   }
 
   func resolvedScrollView() -> UIScrollView? {
-    if let scrollView,
-       isUsableTimelineScrollView(scrollView) {
-      return scrollView
-    }
-    scrollView = nil
-    if let probe = scrollProbeView {
-      scrollView = probe.nearestTimelineScrollView(preferredHeight: viewportHeight)
-      if scrollView != nil {
-        return scrollView
-      }
-    }
-    scrollView = UIView.activeTimelineScrollView(preferredHeight: viewportHeight)
-    return scrollView
+    let owned = scrollProbeView?.ownedTimelineScrollView()
+    scrollView = owned
+    return owned
   }
 
-  private func isUsableTimelineScrollView(_ scrollView: UIScrollView) -> Bool {
-    guard scrollView.window != nil,
-          !(scrollView is UITextView),
-          scrollView.bounds.height > 0,
-          scrollView.bounds.width > 0 else {
-      return false
-    }
-    guard viewportHeight > Self.minimumViewportHeightForScrollViewValidation else {
-      return true
-    }
-    return scrollView.bounds.height + Self.scrollViewViewportHeightTolerance >= viewportHeight
-  }
-
-  private static let minimumViewportHeightForScrollViewValidation: CGFloat = 120
-  private static let scrollViewViewportHeightTolerance: CGFloat = 24
 }
 
 private struct TimelineVisibleRowPreferenceKey: PreferenceKey {
@@ -3944,37 +4452,26 @@ private struct TimelineScrollViewProbe: UIViewRepresentable {
   var onContentSizeChange: () -> Void
   var onContentOffsetChange: () -> Void
 
-  func makeUIView(context: Context) -> UIView {
-    let view = UIView(frame: .zero)
+  func makeUIView(context: Context) -> TimelineScrollViewProbeView {
+    let view = TimelineScrollViewProbeView(frame: .zero)
     view.isUserInteractionEnabled = false
+    view.coordinator = context.coordinator
+    runtimeState?.scrollProbeView = view
     context.coordinator.runtimeState = runtimeState
     context.coordinator.isActive = isActive
     context.coordinator.immediateBottomTarget = immediateBottomTarget
     context.coordinator.allowsBottomNormalization = allowsBottomNormalization
     context.coordinator.shouldHandleContentSizeChange = shouldHandleContentSizeChange
-    DispatchQueue.main.async {
-      runtimeState?.scrollProbeView = view
-      context.coordinator.runtimeState = runtimeState
-      context.coordinator.isActive = isActive
-      guard isActive else {
-        runtimeState?.scrollView = nil
-        context.coordinator.observe(nil)
-        return
-      }
-      let scrollView = context.coordinator.resolveTimelineScrollView(from: view)
-      runtimeState?.scrollView = scrollView
-      context.coordinator.immediateBottomTarget = immediateBottomTarget
-      context.coordinator.allowsBottomNormalization = allowsBottomNormalization
-      context.coordinator.shouldHandleContentSizeChange = shouldHandleContentSizeChange
-      context.coordinator.observe(scrollView)
-      if context.coordinator.immediateBottomTarget != nil {
-        context.coordinator.applyImmediateBottomJumpIfNeeded(to: scrollView, source: "makeUIView")
-      }
+    DispatchQueue.main.async { [weak view, weak coordinator = context.coordinator] in
+      guard let view else { return }
+      coordinator?.rebind(from: view, source: "makeUIView")
     }
     return view
   }
 
-  func updateUIView(_ uiView: UIView, context: Context) {
+  func updateUIView(_ uiView: TimelineScrollViewProbeView, context: Context) {
+    uiView.coordinator = context.coordinator
+    runtimeState?.scrollProbeView = uiView
     context.coordinator.onContentSizeChange = onContentSizeChange
     context.coordinator.onContentOffsetChange = onContentOffsetChange
     context.coordinator.runtimeState = runtimeState
@@ -3983,24 +4480,9 @@ private struct TimelineScrollViewProbe: UIViewRepresentable {
     context.coordinator.allowsBottomNormalization = allowsBottomNormalization
     context.coordinator.shouldHandleContentSizeChange = shouldHandleContentSizeChange
     context.coordinator.logProbeUpdate()
-    DispatchQueue.main.async {
-      runtimeState?.scrollProbeView = uiView
-      context.coordinator.runtimeState = runtimeState
-      context.coordinator.isActive = isActive
-      guard isActive else {
-        runtimeState?.scrollView = nil
-        context.coordinator.observe(nil)
-        return
-      }
-      let scrollView = context.coordinator.resolveTimelineScrollView(from: uiView)
-      runtimeState?.scrollView = scrollView
-      context.coordinator.immediateBottomTarget = immediateBottomTarget
-      context.coordinator.allowsBottomNormalization = allowsBottomNormalization
-      context.coordinator.shouldHandleContentSizeChange = shouldHandleContentSizeChange
-      context.coordinator.observe(scrollView)
-      if context.coordinator.immediateBottomTarget != nil {
-        context.coordinator.applyImmediateBottomJumpIfNeeded(to: scrollView, source: "updateUIView")
-      }
+    DispatchQueue.main.async { [weak uiView, weak coordinator = context.coordinator] in
+      guard let uiView else { return }
+      coordinator?.rebind(from: uiView, source: "updateUIView")
     }
   }
 
@@ -4009,6 +4491,16 @@ private struct TimelineScrollViewProbe: UIViewRepresentable {
       onContentSizeChange: onContentSizeChange,
       onContentOffsetChange: onContentOffsetChange
     )
+  }
+
+  static func dismantleUIView(_ uiView: TimelineScrollViewProbeView, coordinator: Coordinator) {
+    uiView.coordinator = nil
+    coordinator.isActive = false
+    coordinator.observe(nil)
+    guard let runtimeState = coordinator.runtimeState,
+          runtimeState.scrollProbeView === uiView else { return }
+    runtimeState.scrollProbeView = nil
+    runtimeState.scrollView = nil
   }
 
   final class Coordinator {
@@ -4043,25 +4535,36 @@ private struct TimelineScrollViewProbe: UIViewRepresentable {
       self.onContentOffsetChange = onContentOffsetChange
     }
 
+    func rebind(from view: UIView, source: String) {
+      guard let runtimeState, runtimeState.scrollProbeView === view else { return }
+      guard isActive, view.window != nil else {
+        runtimeState.scrollView = nil
+        observe(nil)
+        return
+      }
+      let owned = resolveTimelineScrollView(from: view)
+      runtimeState.scrollView = owned
+      observe(owned)
+      if immediateBottomTarget != nil {
+        applyImmediateBottomJumpIfNeeded(to: owned, source: source)
+      }
+    }
+
     func resolveTimelineScrollView(from view: UIView) -> UIScrollView? {
-      guard isActive else {
-        return nil
-      }
-      let preferredHeight = runtimeState?.viewportHeight ?? 0
-      if let scrollView = view.nearestTimelineScrollView(preferredHeight: preferredHeight) {
-        return scrollView
-      }
-      let fallbackScrollView = runtimeState?.resolvedScrollView()
-      if let fallbackScrollView {
+      guard isActive,
+            runtimeState?.scrollProbeView === view else { return nil }
+      let owned = view.ownedTimelineScrollView()
+      if owned == nil {
         NEChatSwiftUILogger.log(
-          "timeline diagnostic probeResolve fallback=runtimeState target=\(immediateBottomTarget?.id ?? "nil") targetAgeMs=\(immediateBottomTarget?.ageMilliseconds.description ?? "nil") offsetY=\(fallbackScrollView.contentOffset.y) contentH=\(fallbackScrollView.contentSize.height) boundsH=\(fallbackScrollView.bounds.height)"
-        )
-      } else {
-        NEChatSwiftUILogger.log(
-          "timeline diagnostic probeResolve fallback=nil target=\(immediateBottomTarget?.id ?? "nil") targetAgeMs=\(immediateBottomTarget?.ageMilliseconds.description ?? "nil") preferredH=\(preferredHeight) hierarchy=\(view.timelineSuperviewTrace())"
+          "timeline diagnostic probeResolve owned=nil hierarchy=\(view.timelineSuperviewTrace())"
         )
       }
-      return fallbackScrollView
+      return owned
+    }
+
+    private func owns(_ scrollView: UIScrollView) -> Bool {
+      isActive && observedScrollView === scrollView &&
+        runtimeState?.resolvedScrollView() === scrollView
     }
 
     func observe(_ scrollView: UIScrollView?) {
@@ -4084,7 +4587,7 @@ private struct TimelineScrollViewProbe: UIViewRepresentable {
         options: [.new]
       ) { [weak self] _, change in
         guard let self,
-              self.isActive,
+              self.owns(scrollView),
               let nextSize = change.newValue,
               nextSize != self.lastContentSize else {
           return
@@ -4106,8 +4609,9 @@ private struct TimelineScrollViewProbe: UIViewRepresentable {
           self.logContentSizeChangeSkippedIfNeeded(from: previousSize, to: nextSize)
           return
         }
-        DispatchQueue.main.async { [weak self] in
-          self?.onContentSizeChange()
+        DispatchQueue.main.async { [weak self, weak scrollView] in
+          guard let self, let scrollView, self.owns(scrollView) else { return }
+          self.onContentSizeChange()
         }
       }
       contentOffsetObservation = scrollView.observe(
@@ -4115,7 +4619,7 @@ private struct TimelineScrollViewProbe: UIViewRepresentable {
         options: [.new]
       ) { [weak self] _, change in
         guard let self,
-              self.isActive,
+              self.owns(scrollView),
               let nextOffset = change.newValue,
               nextOffset != self.lastContentOffset else {
           return
@@ -4135,8 +4639,9 @@ private struct TimelineScrollViewProbe: UIViewRepresentable {
               !scrollView.isDecelerating else {
           return
         }
-        DispatchQueue.main.async { [weak self] in
-          self?.onContentOffsetChange()
+        DispatchQueue.main.async { [weak self, weak scrollView] in
+          guard let self, let scrollView, self.owns(scrollView) else { return }
+          self.onContentOffsetChange()
         }
       }
     }
@@ -4167,9 +4672,9 @@ private struct TimelineScrollViewProbe: UIViewRepresentable {
         NEChatSwiftUILogger.log("timeline diagnostic probeImmediate skip source=\(source) reason=noTarget")
         return
       }
-      guard let scrollView else {
+      guard let scrollView, owns(scrollView) else {
         NEChatSwiftUILogger.log(
-          "timeline diagnostic probeImmediate skip source=\(source) id=\(target.id) ageMs=\(target.ageMilliseconds) reason=noScrollView"
+          "timeline diagnostic probeImmediate skip source=\(source) id=\(target.id) ageMs=\(target.ageMilliseconds) reason=noOwnedScrollView"
         )
         return
       }
@@ -4216,6 +4721,7 @@ private struct TimelineScrollViewProbe: UIViewRepresentable {
 
     private func normalizeOverscrolledBottomIfNeeded(_ scrollView: UIScrollView,
                                                      source: String) {
+      guard owns(scrollView) else { return }
       guard allowsBottomNormalization() else {
         bottomNormalizationGeneration += 1
         NEChatSwiftUILogger.log(
@@ -4280,8 +4786,7 @@ private struct TimelineScrollViewProbe: UIViewRepresentable {
       DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak scrollView] in
         guard let self,
               let scrollView,
-              self.isActive,
-              self.observedScrollView === scrollView,
+              self.owns(scrollView),
               self.bottomNormalizationGeneration == generation else {
           return
         }
@@ -4378,114 +4883,45 @@ private struct TimelineScrollViewProbe: UIViewRepresentable {
   }
 }
 
-private extension UIView {
-  static func activeTimelineScrollView(preferredHeight: CGFloat = 0) -> UIScrollView? {
-    UIApplication.shared.connectedScenes
-      .compactMap { $0 as? UIWindowScene }
-      .flatMap(\.windows)
-      .filter { !$0.isHidden && $0.alpha > 0 }
-      .compactMap { $0.firstTimelineScrollView(preferredHeight: preferredHeight) }
-      .max { lhs, rhs in
-        lhs.timelineScrollViewScore(preferredHeight: preferredHeight) <
-          rhs.timelineScrollViewScore(preferredHeight: preferredHeight)
-      }
+/// Lifecycle events for the same existing probe, not another native boundary.
+/// Queued work always rechecks the coordinator's current owner and activity.
+private final class TimelineScrollViewProbeView: UIView {
+  weak var coordinator: TimelineScrollViewProbe.Coordinator?
+
+  override func didMoveToWindow() {
+    super.didMoveToWindow()
+    requestRebind(source: "didMoveToWindow")
   }
 
-  func nearestTimelineScrollView(preferredHeight: CGFloat = 0) -> UIScrollView? {
-    if let enclosing = enclosingScrollView(),
-       enclosing.isTimelineScrollViewCandidate(preferredHeight: preferredHeight) {
-      return enclosing
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    requestRebind(source: "layoutSubviews")
+  }
+
+  private func requestRebind(source: String) {
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      self.coordinator?.rebind(from: self, source: source)
     }
-    let searchRoot = superview ?? window
-    return searchRoot?.firstTimelineScrollView(near: self, preferredHeight: preferredHeight)
   }
+}
 
-  func enclosingScrollView() -> UIScrollView? {
-    var view = superview
-    while let current = view {
-      if let scrollView = current as? UIScrollView {
+private extension UIView {
+  /// Ownership comes only from this probe's content ancestry. An unusable
+  /// nearest scroll view must not authorize a farther container or another pane.
+  func ownedTimelineScrollView() -> UIScrollView? {
+    guard let window else { return nil }
+    var ancestor = superview
+    while let view = ancestor {
+      if let scrollView = view as? UIScrollView, !(scrollView is UITextView) {
+        guard scrollView.window === window,
+              scrollView.bounds.width > 0, scrollView.bounds.height > 0,
+              scrollView.bounds.width.isFinite, scrollView.bounds.height.isFinite else { return nil }
         return scrollView
       }
-      view = current.superview
+      ancestor = view.superview
     }
     return nil
-  }
-
-  func firstTimelineScrollView(near probe: UIView? = nil,
-                               preferredHeight: CGFloat = 0) -> UIScrollView? {
-    timelineScrollViewCandidates()
-      .max { lhs, rhs in
-        lhs.timelineScrollViewScore(near: probe, preferredHeight: preferredHeight) <
-          rhs.timelineScrollViewScore(near: probe, preferredHeight: preferredHeight)
-      }
-  }
-
-  func timelineScrollViewCandidates() -> [UIScrollView] {
-    var candidates = [UIScrollView]()
-    if let scrollView = self as? UIScrollView,
-       !(scrollView is UITextView),
-       scrollView.bounds.height > 0,
-       scrollView.bounds.width > 0 {
-      candidates.append(scrollView)
-    }
-    for subview in subviews {
-      candidates.append(contentsOf: subview.timelineScrollViewCandidates())
-    }
-    return candidates
-  }
-
-  func isTimelineScrollViewCandidate(preferredHeight: CGFloat) -> Bool {
-    guard let scrollView = self as? UIScrollView,
-          !(scrollView is UITextView),
-          scrollView.bounds.height > 0,
-          scrollView.bounds.width > 0 else {
-      return false
-    }
-    guard preferredHeight > 120 else {
-      return true
-    }
-    return scrollView.bounds.height + 24 >= preferredHeight
-  }
-
-  func timelineScrollViewScore(near probe: UIView? = nil,
-                               preferredHeight: CGFloat = 0) -> CGFloat {
-    guard let scrollView = self as? UIScrollView else {
-      return 0
-    }
-    let scrollableHeight = max(0, scrollView.contentSize.height - scrollView.bounds.height)
-    let areaScore = scrollView.bounds.width * scrollView.bounds.height / 1000
-    let scrollableScore = min(scrollableHeight, 10_000) / 10
-    let heightScore: CGFloat
-    if preferredHeight > 0 {
-      heightScore = max(0, 1000 - abs(scrollView.bounds.height - preferredHeight) * 4)
-    } else {
-      heightScore = 0
-    }
-    let proximityScore = timelineScrollViewProximityScore(near: probe)
-    return heightScore + scrollableScore + areaScore + proximityScore
-  }
-
-  func timelineScrollViewProximityScore(near probe: UIView?) -> CGFloat {
-    guard let probe,
-          let probeFrame = probe.timelineWindowFrame(),
-          let scrollFrame = timelineWindowFrame(),
-          probe.window === window else {
-      return 0
-    }
-    if scrollFrame.contains(probeFrame) || scrollFrame.intersects(probeFrame) {
-      return 2000
-    }
-    let dx = max(scrollFrame.minX - probeFrame.maxX, probeFrame.minX - scrollFrame.maxX, 0)
-    let dy = max(scrollFrame.minY - probeFrame.maxY, probeFrame.minY - scrollFrame.maxY, 0)
-    return max(0, 1000 - sqrt(dx * dx + dy * dy))
-  }
-
-  func timelineWindowFrame() -> CGRect? {
-    guard window != nil,
-          !bounds.isEmpty else {
-      return nil
-    }
-    return convert(bounds, to: nil)
   }
 
   func timelineSuperviewTrace(limit: Int = 8) -> String {

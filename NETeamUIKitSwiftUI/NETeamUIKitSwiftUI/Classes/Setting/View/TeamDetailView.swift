@@ -3,13 +3,42 @@
 // found in the LICENSE file.
 
 import NEChatKit
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import SwiftUI
+
+@MainActor
+public struct NETeamOwnedPresentationActions {
+  public let open: (NEAdaptivePresentationSource, String) -> Bool
+
+  public init(open: @escaping (NEAdaptivePresentationSource, String) -> Bool) { self.open = open }
+}
+
+private struct NETeamOwnedPresentationActionsKey: EnvironmentKey {
+  static var defaultValue: NETeamOwnedPresentationActions? { nil }
+}
+
+extension EnvironmentValues {
+  public internal(set) var neTeamOwnedPresentationActions: NETeamOwnedPresentationActions? {
+    get { self[NETeamOwnedPresentationActionsKey.self] }
+    set { self[NETeamOwnedPresentationActionsKey.self] = newValue }
+  }
+}
+
+public extension View {
+  func neTeamOwnedPresentationActions(_ actions: NETeamOwnedPresentationActions?) -> some View {
+    environment(\.neTeamOwnedPresentationActions, actions)
+  }
+}
 
 public struct TeamDetailView: View {
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.neAdaptiveNavigationContext) private var navigationContext
+  @Environment(\.neAdaptivePageSourceActions) private var sourceActions
+  @Environment(\.neTeamOwnedPresentationActions) private var ownedActions
   @StateObject private var viewModel: TeamDetailViewModel
   @State private var pendingTeamChatConversationId: String?
+  @State private var sourceHostID = UUID()
+  @State private var sourceLifecycleID = UUID()
   private let token: NETeamThemeToken
   private let style: NETeamSwiftUIStyleMode
   private let onOpenTeamChat: ((String) -> Void)?
@@ -46,9 +75,14 @@ public struct TeamDetailView: View {
     }
     .navigationBarBackButtonHidden(true)
     .toolbar(.hidden, for: .navigationBar)
-    .onAppear {
+    .neAdaptivePageLifecycle(onAppear: {
       viewModel.refreshIfNeeded()
-    }
+      sourceHostID = UUID()
+      sourceActions?.appear(sourceHostID)
+    }, onDisappear: { sourceActions?.hide(sourceHostID) })
+    .neAdaptivePageLifecycleScope(sourceActions == nil ? nil : navigationContext.map {
+      .init(occurrenceID: sourceLifecycleID, isPresented: $0.isPresented)
+    })
     .onDisappear(perform: openPendingTeamChatIfNeeded)
     .neCommonToastOverlay(
       NETeamCommonPresentation.toast(viewModel.state.toast),
@@ -126,7 +160,7 @@ public struct TeamDetailView: View {
           isLoading: viewModel.state.isApplying,
           minHeight: 66
         ) {
-          viewModel.primaryAction(onOpenTeamChat: prepareTeamChatHandoff)
+          performPrimaryAction()
         }
       }
     }
@@ -158,6 +192,21 @@ public struct TeamDetailView: View {
     snapshot.isJoined
       ? NETeamUIKitSwiftUIBundle.localized(NETeamLocalizableKey.chat, value: "Go Chat")
       : NETeamUIKitSwiftUIBundle.localized(NETeamLocalizableKey.joinTeam, value: "Join Team")
+  }
+
+  private func performPrimaryAction() {
+    guard let ownedActions else {
+      viewModel.primaryAction(onOpenTeamChat: prepareTeamChatHandoff)
+      return
+    }
+    var source: NEAdaptivePresentationSource?
+    viewModel.primaryAction(onOpenTeamChat: { conversationID in
+      guard let source, source.isCurrent() else { return }
+      if ownedActions.open(source, conversationID) { dismiss() }
+    }, beginPresentation: {
+      source = sourceActions?.capture(sourceHostID)
+      return source?.isCurrent() == true
+    }, mayHandleResult: { source?.isCurrent() == true }, didFinish: { source?.finish() })
   }
 
   private func prepareTeamChatHandoff(_ conversationId: String) {

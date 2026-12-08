@@ -146,11 +146,6 @@ public final class NEChatKitHistoryLoader: ChatHistoryLoading {
 
   private func loadTopicHistory(_ request: ChatHistoryLoadRequest,
                                 completion: @escaping (Result<ChatHistoryLoadResult, Error>) -> Void) {
-    guard let topic = request.context?.topic else {
-      completion(.success(ChatHistoryLoadResult()))
-      return
-    }
-
     resolveAnchorMessage(for: request) { [weak self] result in
       guard let self else {
         return
@@ -158,7 +153,47 @@ public final class NEChatKitHistoryLoader: ChatHistoryLoading {
 
       switch result {
       case .success(let anchorMessage):
-        self.loadTopicHistory(request, topic: topic, anchorMessage: anchorMessage, completion: completion)
+        if let topic = request.context?.topic {
+          self.loadTopicHistory(request, topic: topic, anchorMessage: anchorMessage, completion: completion)
+          return
+        }
+
+        // A route restored from a message can arrive before its Topic model is
+        // attached. Resolve it from the message reference instead of silently
+        // presenting an empty conversation.
+        if let topicRefer = anchorMessage?.topicRefer,
+           topicRefer.conversationId == request.conversationId,
+           topicRefer.topicId > 0,
+           topicRefer.createTime > 0 {
+          self.topicRepo.getTopicByRefer(topicRefer) { topic, error in
+            guard let topic else {
+              let resolvedError = error ?? NSError(
+                domain: "NEChatUIKitSwiftUI.ChatHistory",
+                code: 1001,
+                userInfo: [NSLocalizedDescriptionKey: "Topic is unavailable"]
+              )
+              completion(.failure(resolvedError))
+              return
+            }
+            self.loadTopicHistory(request, topic: topic, anchorMessage: anchorMessage, completion: completion)
+          }
+          return
+        }
+
+        // A brand-new bot sub-session has no Topic or history yet. This is the
+        // only valid empty result; all restored/anchored routes must report a
+        // real failure so the UI can expose retry instead of hiding messages.
+        if request.direction == .initial,
+           request.anchorMessage == nil,
+           request.anchorMessageId == nil {
+          completion(.success(ChatHistoryLoadResult()))
+        } else {
+          completion(.failure(NSError(
+            domain: "NEChatUIKitSwiftUI.ChatHistory",
+            code: 1001,
+            userInfo: [NSLocalizedDescriptionKey: "Topic is unavailable"]
+          )))
+        }
       case .failure(let error):
         NEChatSwiftUILogger.log("historyLoader resolveAnchor topic failed error=\(error)")
         completion(.failure(error))
@@ -206,7 +241,7 @@ public final class NEChatKitHistoryLoader: ChatHistoryLoading {
       let hasMoreNewer = option.direction == .QUERY_DIRECTION_ASC
         ? Self.hasMoreTopicHistory(result: result, loadedCount: messages.count, limit: option.limit, nextAnchorMessage: nextNewerAnchorMessage)
         : false
-      completion(.success(ChatHistoryLoadResult(
+      let loadResult = ChatHistoryLoadResult(
         rows: rows,
         messages: messages,
         hasMoreOlder: hasMoreOlder,
@@ -216,7 +251,14 @@ public final class NEChatKitHistoryLoader: ChatHistoryLoading {
         oldestAnchorMessage: nextOlderAnchorMessage,
         newestAnchorMessage: nextNewerAnchorMessage,
         loadedMessageCount: messages.count
-      )))
+      )
+      self.loadReadReceiptsIfNeeded(
+        request: request,
+        messages: messages,
+        result: loadResult,
+        currentAccountId: currentAccountId,
+        completion: completion
+      )
     }
   }
 
@@ -427,7 +469,7 @@ public final class NEChatKitHistoryLoader: ChatHistoryLoading {
                                         completion: @escaping (Result<ChatHistoryLoadResult, Error>) -> Void) {
     let receiptRequest = ChatReadReceiptStateLoadRequest(
       conversationId: request.conversationId,
-      kind: ChatSessionKind(conversationId: request.conversationId),
+      kind: request.context?.kind ?? ChatSessionKind(conversationId: request.conversationId),
       messages: messages,
       rows: result.rows,
       currentAccountId: currentAccountId,
@@ -475,9 +517,9 @@ public struct ChatReadReceiptStateLoadRequest {
 
   public var shouldLoad: Bool {
     switch kind {
-    case .p2p, .team:
+    case .p2p, .team, .botSubSession, .topic:
       return rows.contains { $0.direction == .outgoing && $0.isReadReceiptEnabled }
-    case .botSubSession, .topic, .history:
+    case .history:
       return false
     }
   }
@@ -498,11 +540,11 @@ public final class NEChatKitReadReceiptStateLoader: ChatReadReceiptStateLoading 
   public func load(_ request: ChatReadReceiptStateLoadRequest,
                    completion: @escaping (Result<[MessageRowState], Error>) -> Void) {
     switch request.kind {
-    case .p2p:
+    case .p2p, .botSubSession, .topic:
       loadP2PReadReceipt(request, completion: completion)
     case .team:
       loadTeamReadReceipts(request, completion: completion)
-    case .botSubSession, .topic, .history:
+    case .history:
       completion(.success(request.rows))
     }
   }
@@ -589,7 +631,8 @@ public final class NEChatKitReadReceiptStateLoader: ChatReadReceiptStateLoading 
       }
       let rows = request.rows.map { row in
         guard Self.shouldApplyLoadedReceipt(to: row),
-              let receipt = receiptMap[row.id] else {
+              let clientID = row.presentationIdentity == nil ? row.id : row.sourceProvenance.identity?.clientID,
+              let receipt = receiptMap[clientID] else {
           return row
         }
         var next = row

@@ -7,11 +7,13 @@ import NEChatUIKitSwiftUI
 import NEContactUIKitSwiftUI
 import NEConversationUIKitSwiftUI
 import NEAISearchKitSwiftUI
+import NEBaseUIKitSwiftUI
 import NETeamUIKitSwiftUI
 import NIMSDK
 import SwiftUI
 import UIKit
 
+/// Coordinates app initialization and NIMSDK setup for the open-source POC login.
 /// Coordinates the IMUIKitExample startup flow in a SwiftUI app shell.
 @MainActor
 enum AppBootstrap {
@@ -22,6 +24,7 @@ enum AppBootstrap {
 
     static func setup(completion: @escaping () -> Void) {
         setupIM()
+        setupCallUIKit()
         IMKitConfigCenter.shared.enableTeamJoinAgreeModelAuth = true
         setupSwiftUIModules()
         loginWithStoredPrivateCredentialsIfNeeded(completion: completion)
@@ -54,6 +57,7 @@ enum AppBootstrap {
             )
         }
         chatConfig.nativeBoundaryHandler = chatBoundaryService.nativeBoundaryHandler
+        chatConfig.callInteractionHandler = chatBoundaryService.callInteractionHandler
         chatConfig.mediaPreviewHandler = chatBoundaryService.mediaPreviewHandler
         chatConfig.mediaImageSaveHandler = { item in
             try await chatBoundaryService.saveImageToPhotoLibrary(item)
@@ -64,7 +68,6 @@ enum AppBootstrap {
         chatConfig.urlInteractionHandler = chatBoundaryService.urlInteractionHandler
         chatConfig.fileInteractionHandler = chatBoundaryService.fileInteractionHandler
         chatConfig.locationInteractionHandler = chatBoundaryService.locationInteractionHandler
-        chatConfig.callInteractionHandler = chatBoundaryService.callInteractionHandler
         chatConfig.avatarSelectionHandler = chatBoundaryService.avatarSelectionHandler
         chatConfig.aiRobotConfigClipboardHandler = chatBoundaryService.aiRobotConfigClipboardHandler
         chatConfig.securityWarningContentProvider = { context in
@@ -203,20 +206,18 @@ enum AppBootstrap {
         }
 
         ChatSwiftUIConfigCenter.shared.update(chatConfig)
-        let chatRouter = NEChatUIKitSwiftUIClient.shared.router
         NEChatUIKitSwiftUIClient.shared.setup(
             config: chatConfig,
-            router: chatRouter,
             registerLegacyRoutes: true
         )
         DemoPushConfigStore.applySavedConfig()
         NEChatUIKitSwiftUIClient.shared.installPushRoutePayloadBeforeSend()
 
         var conversationConfig = ConversationSwiftUIConfig()
-        conversationConfig.showScanQREntry = false
-        conversationConfig.searchHandler = {
-            Router.shared.use(SearchContactPageRouter)
-        }
+        // Keep the conversation action menu aligned with UIKit: scanning is enabled by default.
+        conversationConfig.showScanQREntry = true
+        // 会话搜索使用 SwiftUI 内置搜索页（与 Swift 一样 push 进会话列表列）。
+        // 客户仍可通过 ConversationSwiftUIConfig.searchHandler 覆盖。
         conversationConfig.bodyTopContentProvider = { _ in
             AnyView(ConversationSecurityWarningBannerView(message: localizable("security_warning")))
         }
@@ -227,11 +228,17 @@ enum AppBootstrap {
         contactConfig.showTitleBar = true
         contactConfig.showSearchEntry = true
         contactConfig.showAddEntry = true
-        contactConfig.showsAIRobotEntry = false
+        contactConfig.showsAIRobotEntry = true
         contactConfig.currentUserInfoViewProvider = { _ in
             AnyView(
                 MineView()
                     .environmentObject(AppEnvironment.shared)
+            )
+        }
+        // 对齐 Swift：通讯录搜索复用会话搜索（好友 / 讨论组 / 群）。
+        contactConfig.searchPageProvider = { contactToken, openRoute in
+            AnyView(
+                ExampleContactConversationSearchView(contactToken: contactToken, openRoute: openRoute)
             )
         }
         NEContactUIKitSwiftUIClient.shared.setup(config: contactConfig)
@@ -328,7 +335,6 @@ enum AppBootstrap {
 
     static func syncSwiftUIModuleLanguage() {
         var chatConfig = ChatSwiftUIConfigCenter.shared.current()
-        chatConfig.translationLanguages = ChatSwiftUIConfig.defaultTranslationLanguages()
         NEChatUIKitSwiftUIClient.shared.updateConfig(chatConfig)
 
         var contactConfig = ContactSwiftUIConfigCenter.shared.config
@@ -351,63 +357,56 @@ enum AppBootstrap {
         let option = V2NIMLoginOption()
         option.syncLevel = .DATA_SYNC_TYPE_LEVEL_BASIC
         IMKitClient.instance.login(accid, token, option) { error in
-            if let error {
-                if error.code == inValidTokenCode {
-                    onLoginFailure?(localizable("login_token_expired"))
-                } else if error.code == userBannedCode {
-                    onLoginFailure?(localizable("account_forbidden"))
-                } else {
-                    onLoginFailure?(DemoNetworkPresentation.message(for: error, fallbackKey: "login_failed"))
-                }
-            } else {
-                onLoginSuccess?()
+            let errorCode = error?.code
+            let fallbackMessage = error.map {
+                DemoNetworkPresentation.message(for: $0, fallbackKey: "login_failed")
             }
-            completion()
+            Task { @MainActor in
+                if let errorCode {
+                    if errorCode == inValidTokenCode {
+                        onLoginFailure?(localizable("login_token_expired"))
+                    } else if errorCode == userBannedCode {
+                        onLoginFailure?(localizable("account_forbidden"))
+                    } else if let fallbackMessage {
+                        onLoginFailure?(fallbackMessage)
+                    }
+                } else {
+                    onLoginSuccess?()
+                }
+                completion()
+            }
         }
     }
 
-    // MARK: - Direct IM login
+    // MARK: - POC direct IM login
 
     static func loginPOC(account: String, token: String) {
         let option = V2NIMLoginOption()
         option.syncLevel = .DATA_SYNC_TYPE_LEVEL_BASIC
         IMKitClient.instance.login(account, token, option) { error in
-            if let error {
-                if error.code == inValidTokenCode {
-                    onLoginFailure?(localizable("login_token_expired"))
-                } else if error.code == userBannedCode {
-                    onLoginFailure?(localizable("account_forbidden"))
+            let errorCode = error?.code
+            let fallbackMessage = error.map {
+                DemoNetworkPresentation.message(for: $0, fallbackKey: "login_failed")
+            }
+            Task { @MainActor in
+                if let errorCode {
+                    if errorCode == inValidTokenCode {
+                        onLoginFailure?(localizable("login_token_expired"))
+                    } else if errorCode == userBannedCode {
+                        onLoginFailure?(localizable("account_forbidden"))
+                    } else if let fallbackMessage {
+                        onLoginFailure?(fallbackMessage)
+                    }
                 } else {
-                    onLoginFailure?(DemoNetworkPresentation.message(for: error, fallbackKey: "login_failed"))
+                    onLoginSuccess?()
                 }
-            } else {
-                var config = DemoPrivateCloudConfigStore.getConfig()
-                config.accountId = account
-                config.accountIdToken = token
-                DemoPrivateCloudConfigStore.saveConfig(config)
-                onLoginSuccess?()
             }
         }
-    }
-
-    private static func loginWithStoredPrivateCredentialsIfNeeded(completion: @escaping () -> Void) {
-        let config = DemoPrivateCloudConfigStore.getConfig()
-        guard config.enableCustomConfig,
-              let account = config.accountId?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !account.isEmpty,
-              let token = config.accountIdToken?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !token.isEmpty else {
-            completion()
-            return
-        }
-
-        loginIM(accid: account, token: token, completion: completion)
     }
 
     // MARK: - Post-login initialization
 
     static func initAfterLogin() {
-        setupCallUIKit()
         setupSwiftUIModules()
         warmUpSharedCaches()
         AppDelegate.active?.flushPendingPushNotifications()
@@ -422,6 +421,19 @@ enum AppBootstrap {
             NESubscribeManager.shared.cleanCache()
             completion?(error)
         }
+    }
+
+    private static func loginWithStoredPrivateCredentialsIfNeeded(completion: @escaping () -> Void) {
+        let config = DemoPrivateCloudConfigStore.getConfig()
+        guard config.enableCustomConfig,
+              let account = config.accountId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !account.isEmpty,
+              let token = config.accountIdToken?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !token.isEmpty else {
+            completion()
+            return
+        }
+        loginIM(accid: account, token: token, completion: completion)
     }
 
     private static func warmUpSharedCaches() {
@@ -851,6 +863,35 @@ private struct ExamplePinMessagesHostView: View {
     let onSelectMessage: (PinMessageSelection) -> Void
     let onBack: () -> Void
     @StateObject private var interactionViewModel = MineCollectionInteractionViewModel(usesForwardSelectionHandler: false)
+    @Environment(\.neAdaptiveColumnOverlayCenter) private var columnOverlayCenter
+
+    /// 自适应列内：文本预览走列内覆盖页，与 Swift 的标记/收藏预览一致。
+    private var adaptiveTextPreview: ChatTextPreviewState? {
+        guard columnOverlayCenter != nil,
+              case let .text(preview)? = interactionViewModel.presentedPreview else { return nil }
+        return preview
+    }
+
+    private var textPreviewColumnBinding: Binding<Bool> {
+        Binding(
+            get: { adaptiveTextPreview != nil },
+            set: { presented in
+                if !presented { interactionViewModel.presentedPreview = nil }
+            }
+        )
+    }
+
+    /// 自适应列内不再用窗口级 fullScreenCover 呈现文本预览。
+    private var fullScreenPreviewBinding: Binding<CollectionPresentedPreview?> {
+        Binding(
+            get: {
+                guard let preview = interactionViewModel.presentedPreview else { return nil }
+                if case .text = preview, columnOverlayCenter != nil { return nil }
+                return preview
+            },
+            set: { interactionViewModel.presentedPreview = $0 }
+        )
+    }
 
     var body: some View {
         PinMessagesView(
@@ -897,17 +938,32 @@ private struct ExamplePinMessagesHostView: View {
             DemoWebPageView(title: route.title, url: route.url)
                 .demoHidesTabBar()
         }
-        .fullScreenCover(item: $interactionViewModel.presentedPreview) { preview in
+        .fullScreenCover(item: fullScreenPreviewBinding) { preview in
             presentedPreviewDestination(preview, token: token)
                 .demoHidesTabBar()
         }
-        .sheet(item: $interactionViewModel.forwardSelection) { selection in
-            MineCollectionForwardSelectionView(
-                token: token,
-                request: selection.request,
-                onComplete: interactionViewModel.completeForwardSelection
-            )
+        .neAdaptiveColumnOverlay(
+            isPresented: textPreviewColumnBinding,
+            detent: .fill,
+            dimOpacity: 0,
+            dismissOnDimTap: false
+        ) {
+            if let preview = adaptiveTextPreview {
+                ChatTextPreviewView(preview: preview, token: token) { url, displayText, preview in
+                    interactionViewModel.openURL(url, displayText: displayText,
+                                                 source: .textPreview, preview: preview)
+                }
+                .environment(\.neChatChildRouteBackAction, {
+                    interactionViewModel.presentedPreview = nil
+                })
+                .id(preview.id)
+            }
         }
+        .modifier(CollectionForwardSelectionPresenter(
+            selection: $interactionViewModel.forwardSelection,
+            token: token,
+            onComplete: interactionViewModel.completeForwardSelection
+        ))
         .neCommonTransientOverlay(
             interactionViewModel.toast,
             placement: .top,
@@ -1049,13 +1105,11 @@ private struct TeamHistorySearchHostView: View {
             teamPresentedPreview(preview, token: token)
                 .demoHidesTabBar()
         }
-        .sheet(item: $interactionViewModel.forwardSelection) { selection in
-            MineCollectionForwardSelectionView(
-                token: token,
-                request: selection.request,
-                onComplete: interactionViewModel.completeForwardSelection
-            )
-        }
+        .modifier(CollectionForwardSelectionPresenter(
+            selection: $interactionViewModel.forwardSelection,
+            token: token,
+            onComplete: interactionViewModel.completeForwardSelection
+        ))
         .neCommonTransientOverlay(
             interactionViewModel.toast,
             placement: .top,
@@ -1150,5 +1204,28 @@ private struct TeamHistorySearchHostView: View {
         case let .file(previewState):
             ChatFilePreviewView(preview: previewState, token: token)
         }
+    }
+}
+
+
+/// 通讯录搜索页：复用会话搜索（Swift 的 SearchContactPageRouter 同样落到 ConversationSearchController）。
+private struct ExampleContactConversationSearchView: View {
+    let contactToken: ContactThemeToken
+    let openRoute: (ContactRouteRequest.Kind) -> Void
+
+    var body: some View {
+        ConversationSearchView(token: conversationToken) { context in
+            if context.kind == .team {
+                if let teamId = context.targetId {
+                    openRoute(.teamChat(teamId: teamId, title: context.title))
+                }
+            } else if let accountId = context.targetId {
+                openRoute(.chat(accountId: accountId, title: context.title))
+            }
+        }
+    }
+
+    private var conversationToken: ConversationThemeToken {
+        contactToken.styleMode == .fun ? FunConversationThemeToken.token : ConversationThemeToken(styleMode: .normal)
     }
 }

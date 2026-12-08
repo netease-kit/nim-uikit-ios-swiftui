@@ -15,6 +15,7 @@ public final class NEChatUIKitSwiftUIClient {
 
   private init() {}
 
+  /// 初始化 Chat 组件；宿主必须调用，内部会完成初始化埋点上报。
   public func setup(config: ChatSwiftUIConfig = ChatSwiftUIConfig(),
                     router: NEChatSwiftUIRouter = NEChatSwiftUIRouter(),
                     registerLegacyRoutes: Bool = false) {
@@ -38,35 +39,25 @@ public final class NEChatUIKitSwiftUIClient {
                                                 }) {
     uninstallPushRoutePayloadBeforeSend()
 
-    let previousBeforeSend = ChatKitClient.shared.beforeSendHandler
-    let previousBeforeSendCompletion = ChatKitClient.shared.beforeSendCompletionHandler
-
-    ChatKitClient.shared.beforeSendHandler = nil
-    ChatKitClient.shared.beforeSendCompletionHandler = { param, completion in
-      let applyPushRoutePayload: (MessageSendParams?) -> Void = { sendParams in
-        guard let sendParams else {
-          completion(nil)
-          return
+    let previousDecorator = ChatKitClient.shared.beforeSendDecorator
+    ChatKitClient.shared.beforeSendDecorator = { sendParams in
+      if let previousDecorator {
+        guard let decorated = previousDecorator(sendParams) else {
+          return nil
         }
-
-        completion(chatRepo.swiftUIApplyPushRoutePayload(
-          to: sendParams,
+        return chatRepo.swiftUIApplyPushRoutePayload(
+          to: decorated,
           currentAccountId: currentAccountProvider()
-        ))
+        )
       }
-
-      if let previousBeforeSend {
-        applyPushRoutePayload(previousBeforeSend(param))
-      } else if let previousBeforeSendCompletion {
-        previousBeforeSendCompletion(param, applyPushRoutePayload)
-      } else {
-        applyPushRoutePayload(param)
-      }
+      return chatRepo.swiftUIApplyPushRoutePayload(
+        to: sendParams,
+        currentAccountId: currentAccountProvider()
+      )
     }
 
     pushRoutePayloadBeforeSendRestore = {
-      ChatKitClient.shared.beforeSendHandler = previousBeforeSend
-      ChatKitClient.shared.beforeSendCompletionHandler = previousBeforeSendCompletion
+      ChatKitClient.shared.beforeSendDecorator = previousDecorator
     }
   }
 
@@ -83,8 +74,9 @@ public final class NEChatUIKitSwiftUIClient {
       return
     }
     ChatKitClient.shared.buryDataPoints(
-      NEChatUIKitSwiftUIConstants.telemetryComponentName,
-      language: NEChatUIKitSwiftUIConstants.telemetryLanguage
+      "ChatUIKitSwiftUI",
+      version: ChatKitClient.componentVersion(for: Bundle(for: NEChatUIKitSwiftUIClient.self),
+                                             fallback: imkitVersion)
     )
     didReportInitialization = true
   }

@@ -10,16 +10,35 @@ public struct NEChatSwiftUIRouteRequest: Identifiable, Equatable {
   public var route: NEChatSwiftUIRoute
   public var sourceURL: String?
   public var createdAt: TimeInterval
+  /// Opaque UI source occurrence. The router does not infer an account or section.
+  public var presentationOriginID: UUID?
 
   public init(id: String = UUID().uuidString,
               route: NEChatSwiftUIRoute,
               sourceURL: String? = nil,
               createdAt: TimeInterval = Date().timeIntervalSince1970) {
+    self.init(id: id, route: route, sourceURL: sourceURL, createdAt: createdAt,
+              presentationOriginID: nil)
+  }
+
+  public init(id: String = UUID().uuidString,
+              route: NEChatSwiftUIRoute,
+              sourceURL: String? = nil,
+              createdAt: TimeInterval = Date().timeIntervalSince1970,
+              presentationOriginID: UUID?) {
     self.id = id
     self.route = route
     self.sourceURL = sourceURL
     self.createdAt = createdAt
+    self.presentationOriginID = presentationOriginID
   }
+}
+
+/// One presentation event per router entry, independent of the legacy callbacks.
+/// SDK payloads stay in the synchronous UI call; this value is not Sendable.
+public enum NEChatSwiftUIRouteEmission {
+  case direct(id: UUID, route: NEChatSwiftUIRoute, presentationOriginID: UUID?)
+  case request(NEChatSwiftUIRouteRequest)
 }
 
 public enum NEChatSwiftUIRouteResult: Equatable {
@@ -53,6 +72,11 @@ public final class NEChatSwiftUIRouter {
   public var onRoute: ((NEChatSwiftUIRoute) -> Void)?
   public var onRouteRequest: ((NEChatSwiftUIRouteRequest) -> Void)?
   public var onDiagnostic: ((NEChatSwiftUIRouteDiagnostic) -> Void)?
+  /// Opt-in synchronous UI observer. With an observer installed, callers must
+  /// submit on the main actor. Legacy callbacks retain their original domain.
+  /// Each entry captures its observer before invoking legacy callbacks; changing
+  /// this property during a callback affects subsequent entries only.
+  public var onPresentationEmission: (@MainActor (NEChatSwiftUIRouteEmission) -> Void)?
   public private(set) var isLegacyRouteRegistered = false
   public private(set) var pendingRequests = [NEChatSwiftUIRouteRequest]()
   public private(set) var diagnostics = [NEChatSwiftUIRouteDiagnostic]()
@@ -68,26 +92,54 @@ public final class NEChatSwiftUIRouter {
   }
 
   public func handle(_ route: NEChatSwiftUIRoute) {
+    handle(route, presentationOriginID: nil)
+  }
+
+  public func handle(_ route: NEChatSwiftUIRoute, presentationOriginID: UUID?) {
+    let observer = onPresentationEmission
+    let emission = NEChatSwiftUIRouteEmission.direct(
+      id: UUID(), route: route, presentationOriginID: presentationOriginID
+    )
     onRoute?(route)
+    emitPresentation(emission, to: observer)
   }
 
   @discardableResult
   public func enqueue(_ route: NEChatSwiftUIRoute,
                       sourceURL: String? = nil,
                       completion: ((NEChatSwiftUIRouteResult) -> Void)? = nil) -> NEChatSwiftUIRouteRequest {
-    let request = NEChatSwiftUIRouteRequest(route: route, sourceURL: sourceURL)
+    enqueue(route, sourceURL: sourceURL, presentationOriginID: nil, completion: completion)
+  }
+
+  @discardableResult
+  public func enqueue(_ route: NEChatSwiftUIRoute,
+                      sourceURL: String? = nil,
+                      presentationOriginID: UUID?,
+                      completion: ((NEChatSwiftUIRouteResult) -> Void)? = nil) -> NEChatSwiftUIRouteRequest {
+    let observer = onPresentationEmission
+    let request = NEChatSwiftUIRouteRequest(
+      route: route, sourceURL: sourceURL, presentationOriginID: presentationOriginID
+    )
     pendingRequests.append(request)
     completions[request.id] = completion
     onRoute?(route)
     onRouteRequest?(request)
     recordDiagnosticIfNeeded(for: request)
+    emitPresentation(.request(request), to: observer)
     return request
   }
 
   @discardableResult
   public func handle(url: String, parameters: [String: Any]? = nil) -> NEChatSwiftUIRoute {
+    handle(url: url, parameters: parameters, presentationOriginID: nil)
+  }
+
+  @discardableResult
+  public func handle(url: String,
+                     parameters: [String: Any]? = nil,
+                     presentationOriginID: UUID?) -> NEChatSwiftUIRoute {
     let route = NEChatSwiftUIRoutePayloadAdapter.route(for: url, parameters: parameters)
-    handle(route)
+    handle(route, presentationOriginID: presentationOriginID)
     if case let .unsupported(_, reason) = route {
       recordDiagnostic(routeId: route.id, sourceURL: url, reason: reason)
     }
@@ -98,8 +150,17 @@ public final class NEChatSwiftUIRouter {
   public func enqueue(url: String,
                       parameters: [String: Any]? = nil,
                       completion: ((NEChatSwiftUIRouteResult) -> Void)? = nil) -> NEChatSwiftUIRouteRequest {
+    enqueue(url: url, parameters: parameters, presentationOriginID: nil, completion: completion)
+  }
+
+  @discardableResult
+  public func enqueue(url: String,
+                      parameters: [String: Any]? = nil,
+                      presentationOriginID: UUID?,
+                      completion: ((NEChatSwiftUIRouteResult) -> Void)? = nil) -> NEChatSwiftUIRouteRequest {
     let route = NEChatSwiftUIRoutePayloadAdapter.route(for: url, parameters: parameters)
-    return enqueue(route, sourceURL: url, completion: completion)
+    return enqueue(route, sourceURL: url, presentationOriginID: presentationOriginID,
+                   completion: completion)
   }
 
   public func complete(_ requestId: String,
@@ -146,6 +207,28 @@ public final class NEChatSwiftUIRouter {
       }
     }
     return true
+  }
+
+  private func emitPresentation(
+    _ emission: NEChatSwiftUIRouteEmission,
+    to observer: (@MainActor (NEChatSwiftUIRouteEmission) -> Void)?
+  ) {
+    guard let observer else { return }
+    guard Thread.isMainThread else {
+      let reason = "Presentation routing requires the main actor"
+      switch emission {
+      case let .direct(_, route, _):
+        recordDiagnostic(routeId: route.id, sourceURL: nil, reason: reason)
+      case let .request(request):
+        // A legacy callback may already have completed or cancelled this entry.
+        guard pendingRequests.contains(where: { $0.id == request.id }) else { return }
+        complete(request.id, result: .failed(reason))
+      }
+      return
+    }
+    MainActor.assumeIsolated {
+      observer(emission)
+    }
   }
 
   private func recordDiagnosticIfNeeded(for request: NEChatSwiftUIRouteRequest) {

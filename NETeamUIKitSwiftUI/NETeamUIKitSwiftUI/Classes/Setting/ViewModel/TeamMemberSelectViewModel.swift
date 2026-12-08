@@ -38,16 +38,51 @@ public final class TeamMemberSelectViewModel: ObservableObject {
   public func load() {
     let generation = UUID()
     loadGeneration = generation
-    state.phase = .loading
+    if state.members.isEmpty {
+      state.phase = .loading
+    }
+    state.isLoadingMembers = true
+    state.memberLoadErrorMessage = nil
 
-    teamRepo.loadSwiftUIManagerSelection(teamId: teamId, teamType: teamType) { [weak self] snapshot, error in
+    teamRepo.loadSwiftUIManagerSelection(
+      teamId: teamId,
+      teamType: teamType,
+      progress: { [weak self] snapshot, phase, error in
+        Task { @MainActor in
+          guard let self, self.loadGeneration == generation else {
+            return
+          }
+          if let snapshot {
+            self.apply(
+              snapshot,
+              preservesSelection: true,
+              prunesMissingSelection: phase == .finished
+            )
+            if phase == .loading || phase == .finished {
+              self.state.phase = .loaded
+            }
+          }
+          self.state.isLoadingMembers = phase == .loading
+          self.state.memberLoadErrorMessage = phase == .failed ? self.message(for: error ?? NSError(domain: "NETeamUIKitSwiftUI", code: -1)) : nil
+          if phase == .failed, let error {
+            let message = self.message(for: error)
+            if self.state.members.isEmpty {
+              self.state.phase = .failed(message)
+            }
+            self.state.toast = NETeamToastState(message: message, style: .error)
+          }
+        }
+      }
+    ) { [weak self] snapshot, error in
       Task { @MainActor in
         guard let self, self.loadGeneration == generation else {
           return
         }
         if let error {
           let message = self.message(for: error)
-          self.state.phase = .failed(message)
+          self.state.isLoadingMembers = false
+          self.state.memberLoadErrorMessage = message
+          self.state.phase = self.state.members.isEmpty ? .failed(message) : .loaded
           self.state.toast = NETeamToastState(message: message, style: .error)
           return
         }
@@ -57,8 +92,10 @@ public final class TeamMemberSelectViewModel: ObservableObject {
           self.state.toast = NETeamToastState(message: message, style: .warning)
           return
         }
-        self.apply(snapshot, preservesSelection: true)
+        self.apply(snapshot, preservesSelection: true, prunesMissingSelection: true)
         self.state.phase = .loaded
+        self.state.isLoadingMembers = false
+        self.state.memberLoadErrorMessage = nil
       }
     }
   }
@@ -93,6 +130,9 @@ public final class TeamMemberSelectViewModel: ObservableObject {
   }
 
   public func submit() {
+    guard !state.isLoadingMembers, state.memberLoadErrorMessage == nil else {
+      return
+    }
     guard !state.selectedAccountIds.isEmpty else {
       state.toast = NETeamToastState(
         message: NETeamUIKitSwiftUIBundle.localized(NETeamLocalizableKey.memberEmptyTip, value: "Select Member"),
@@ -148,9 +188,13 @@ public final class TeamMemberSelectViewModel: ObservableObject {
       return
     }
     state.filteredMembers = state.members.filter { member in
-      member.displayName.localizedCaseInsensitiveContains(keyword) ||
-        member.accountId.localizedCaseInsensitiveContains(keyword) ||
-        (member.teamNick?.localizedCaseInsensitiveContains(keyword) == true)
+      NETeamMemberSearchMatcher.matches(
+        keyword: keyword,
+        teamNick: member.teamNick,
+        friendAlias: member.friendAlias,
+        userNickname: member.userNickname,
+        accountId: member.accountId
+      )
     }
   }
 
@@ -239,12 +283,39 @@ public final class TeamMemberSelectViewModel: ObservableObject {
     let generation = UUID()
     refreshGeneration = generation
 
-    teamRepo.loadSwiftUIManagerSelection(teamId: teamId, teamType: teamType) { [weak self] snapshot, error in
+    teamRepo.loadSwiftUIManagerSelection(
+      teamId: teamId,
+      teamType: teamType,
+      progress: { [weak self] snapshot, phase, error in
+        Task { @MainActor in
+          guard let self, self.refreshGeneration == generation else {
+            return
+          }
+          if let snapshot {
+            self.apply(
+              snapshot,
+              preservesSelection: true,
+              prunesMissingSelection: phase == .finished
+            )
+            if phase == .loading || phase == .finished {
+              self.state.phase = .loaded
+            }
+          }
+          self.state.isLoadingMembers = phase == .loading
+          self.state.memberLoadErrorMessage = phase == .failed ? self.message(for: error ?? NSError(domain: "NETeamUIKitSwiftUI", code: -1)) : nil
+          if phase == .failed, let error, self.state.members.isEmpty {
+            self.state.toast = NETeamToastState(message: self.message(for: error), style: .error)
+          }
+        }
+      }
+    ) { [weak self] snapshot, error in
       Task { @MainActor in
         guard let self, self.refreshGeneration == generation else {
           return
         }
         if let error {
+          self.state.isLoadingMembers = false
+          self.state.memberLoadErrorMessage = self.message(for: error)
           if error.code == teamNotExistCode {
             self.failForMissingTeam()
           } else {
@@ -256,23 +327,31 @@ public final class TeamMemberSelectViewModel: ObservableObject {
           self.failForMissingTeam()
           return
         }
-        self.apply(snapshot, preservesSelection: true)
+        self.apply(snapshot, preservesSelection: true, prunesMissingSelection: true)
+        self.state.isLoadingMembers = false
+        self.state.memberLoadErrorMessage = nil
       }
     }
   }
 
   private func apply(_ snapshot: NETeamSwiftUIManagerSelectionSnapshot,
-                     preservesSelection: Bool) {
+                     preservesSelection: Bool,
+                     prunesMissingSelection: Bool) {
     let members = mergedMembers(snapshot.members, fallback: state.members)
     let allowedAccountIds = Set(members.map(\.accountId))
-    let selectedAccountIds = preservesSelection
-      ? state.selectedAccountIds.intersection(allowedAccountIds)
-      : []
+    let selectedAccountIds: Set<String>
+    if !preservesSelection {
+      selectedAccountIds = []
+    } else if prunesMissingSelection {
+      selectedAccountIds = state.selectedAccountIds.intersection(allowedAccountIds)
+    } else {
+      selectedAccountIds = state.selectedAccountIds
+    }
     state.members = members
     state.selectedManagerCount = snapshot.selectedManagerCount
     state.maxManagerCount = snapshot.maxManagerCount
     state.canSubmit = snapshot.canAddManagers
-    if selectedAccountIds.count > state.selectionLimit {
+    if prunesMissingSelection, selectedAccountIds.count > state.selectionLimit {
       state.selectedAccountIds = Set(snapshot.members
         .filter { selectedAccountIds.contains($0.accountId) }
         .prefix(state.selectionLimit)
@@ -314,6 +393,12 @@ public final class TeamMemberSelectViewModel: ObservableObject {
     }
     if next.teamNick?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
       next.teamNick = existing.teamNick
+    }
+    if next.friendAlias?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+      next.friendAlias = existing.friendAlias
+    }
+    if next.userNickname?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+      next.userNickname = existing.userNickname
     }
     return next
   }

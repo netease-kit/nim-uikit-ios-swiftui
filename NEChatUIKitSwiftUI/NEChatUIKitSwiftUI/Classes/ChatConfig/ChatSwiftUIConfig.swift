@@ -2,6 +2,7 @@
 // Use of this source code is governed by a MIT license that can be
 // found in the LICENSE file.
 
+import NEChatKit
 import SwiftUI
 
 public enum ChatMessageInteraction: Equatable {
@@ -266,13 +267,19 @@ public struct ChatSwiftUIConfig {
   }
 
   private var clampedRevokeTimeGapMinutes: Int
-  public var defaultTranslationLanguage: String
-  public var translationLanguages: [ChatTranslationLanguageState]
   public var isP2PReadReceiptEnabled: Bool
   public var isTeamReadReceiptEnabled: Bool
   public var isP2PPresenceEnabled: Bool
   public var isApplicationActiveProvider: () -> Bool
   public var conversationAtReminderClearHandler: ((String) -> Void)?
+
+  /// 发送消息前的同步拦截回调，与 `ChatKitClient.beforeSend` 命名保持一致。
+  /// 返回 nil 表示拦截发送；与 `beforeSendCompletion` 同时设置时优先使用本回调。
+  public var beforeSend: ((MessageSendParams) -> MessageSendParams?)?
+
+  /// 发送消息前的异步拦截回调，与 `ChatKitClient.beforeSendCompletion` 命名保持一致。
+  /// completion(nil) 表示拦截发送；仅在未设置同步回调时生效。
+  public var beforeSendCompletion: ((MessageSendParams, @escaping (MessageSendParams?) -> Void) -> Void)?
 
   public init(styleMode: ChatStyleMode = .normal,
               titleProvider: ((ChatSessionContext) -> String?)? = nil,
@@ -331,12 +338,12 @@ public struct ChatSwiftUIConfig {
               revokeEditTimeGapMinutes: Int = 2,
               maxTextMessageLength: Int? = nil,
               revokeTimeGapMinutes: Int = ChatSwiftUIConfig.maxRevokeTimeGapMinutes,
-              defaultTranslationLanguage: String = "zh-CHS",
-              translationLanguages: [ChatTranslationLanguageState] = ChatSwiftUIConfig.defaultTranslationLanguages(),
               isP2PReadReceiptEnabled: Bool = true,
               isTeamReadReceiptEnabled: Bool = true,
               isP2PPresenceEnabled: Bool = true,
               isApplicationActiveProvider: @escaping () -> Bool = { true },
+              beforeSend: ((MessageSendParams) -> MessageSendParams?)? = nil,
+              beforeSendCompletion: ((MessageSendParams, @escaping (MessageSendParams?) -> Void) -> Void)? = nil,
               conversationAtReminderClearHandler: ((String) -> Void)? = nil) {
     self.styleMode = styleMode
     self.titleProvider = titleProvider
@@ -393,12 +400,12 @@ public struct ChatSwiftUIConfig {
     self.revokeEditTimeGapMinutes = max(1, revokeEditTimeGapMinutes)
     self.maxTextMessageLength = maxTextMessageLength
     clampedRevokeTimeGapMinutes = Self.clampedRevokeTimeGap(revokeTimeGapMinutes)
-    self.defaultTranslationLanguage = defaultTranslationLanguage
-    self.translationLanguages = translationLanguages
     self.isP2PReadReceiptEnabled = isP2PReadReceiptEnabled
     self.isTeamReadReceiptEnabled = isTeamReadReceiptEnabled
     self.isP2PPresenceEnabled = isP2PPresenceEnabled
     self.isApplicationActiveProvider = isApplicationActiveProvider
+    self.beforeSend = beforeSend
+    self.beforeSendCompletion = beforeSendCompletion
     self.conversationAtReminderClearHandler = conversationAtReminderClearHandler
   }
 
@@ -413,47 +420,6 @@ public struct ChatSwiftUIConfig {
     return themeTokenProvider?(
       ChatThemeTokenContext(styleMode: styleMode, baseToken: baseToken)
     ) ?? baseToken
-  }
-
-  public static func defaultTranslationLanguages() -> [ChatTranslationLanguageState] {
-    [
-      ChatTranslationLanguageState(code: "zh-CHS", title: NEChatUIKitSwiftUIBundle.localized("chat_language_chinese", value: "Chinese")),
-      ChatTranslationLanguageState(code: "en", title: NEChatUIKitSwiftUIBundle.localized("chat_language_english", value: "English")),
-      ChatTranslationLanguageState(code: "ja", title: NEChatUIKitSwiftUIBundle.localized("chat_language_japanese", value: "Japanese")),
-      ChatTranslationLanguageState(code: "ko", title: NEChatUIKitSwiftUIBundle.localized("chat_language_korean", value: "Korean")),
-      ChatTranslationLanguageState(code: "fr", title: NEChatUIKitSwiftUIBundle.localized("chat_language_french", value: "French")),
-      ChatTranslationLanguageState(code: "de", title: NEChatUIKitSwiftUIBundle.localized("chat_language_german", value: "German")),
-      ChatTranslationLanguageState(code: "es", title: NEChatUIKitSwiftUIBundle.localized("chat_language_spanish", value: "Spanish")),
-    ]
-  }
-
-  public static func defaultInputTranslationLanguages() -> [ChatTranslationLanguageState] {
-    [
-      ChatTranslationLanguageState(
-        code: NEChatUIKitSwiftUIBundle.localized("chat_input_translation_prompt_english", value: "English"),
-        title: NEChatUIKitSwiftUIBundle.localized("chat_input_translation_english", value: "English")
-      ),
-      ChatTranslationLanguageState(
-        code: NEChatUIKitSwiftUIBundle.localized("chat_input_translation_prompt_japanese", value: "Japanese"),
-        title: NEChatUIKitSwiftUIBundle.localized("chat_input_translation_japanese", value: "Japanese")
-      ),
-      ChatTranslationLanguageState(
-        code: NEChatUIKitSwiftUIBundle.localized("chat_input_translation_prompt_korean", value: "Korean"),
-        title: NEChatUIKitSwiftUIBundle.localized("chat_input_translation_korean", value: "Korean")
-      ),
-      ChatTranslationLanguageState(
-        code: NEChatUIKitSwiftUIBundle.localized("chat_input_translation_prompt_russian", value: "Russian"),
-        title: NEChatUIKitSwiftUIBundle.localized("chat_input_translation_russian", value: "Russian")
-      ),
-      ChatTranslationLanguageState(
-        code: NEChatUIKitSwiftUIBundle.localized("chat_input_translation_prompt_french", value: "French"),
-        title: NEChatUIKitSwiftUIBundle.localized("chat_input_translation_french", value: "French")
-      ),
-      ChatTranslationLanguageState(
-        code: NEChatUIKitSwiftUIBundle.localized("chat_input_translation_prompt_german", value: "German"),
-        title: NEChatUIKitSwiftUIBundle.localized("chat_input_translation_german", value: "German")
-      ),
-    ]
   }
 
   private static func clampedRevokeTimeGap(_ minutes: Int) -> Int {
@@ -499,15 +465,4 @@ public extension ChatSwiftUIConfig {
     }
   }
 
-}
-
-public extension MessageRowState {
-  public var isTextTranslatable: Bool {
-    switch content {
-    case .text, .richText, .aiStream:
-      return true
-    default:
-      return false
-    }
-  }
 }

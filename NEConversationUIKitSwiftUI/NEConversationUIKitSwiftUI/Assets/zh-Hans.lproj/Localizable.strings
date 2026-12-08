@@ -53,3 +53,7 @@
 
 "leave_team"="离开群聊";
 "leave_team_desc"="您已被移出群聊或该群聊已被解散";
+
+"failed_operation"="操作失败";
+"confirm"="确定";
+"remove"="移除";

@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 import NEChatKit
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import SwiftUI
 
 public struct TeamAvatarEditView: View {
@@ -12,16 +12,19 @@ public struct TeamAvatarEditView: View {
   private let token: NETeamThemeToken
   private let style: NETeamSwiftUIStyleMode
   private let onSaved: () -> Void
+  private let onBack: (() -> Void)?
 
   public init(teamId: String,
               style: NETeamSwiftUIStyleMode = .normal,
               teamType: NETeamSwiftUITeamType = .normal,
               token: NETeamThemeToken? = nil,
+              onBack: (() -> Void)? = nil,
               onSaved: @escaping () -> Void = {}) {
     _viewModel = StateObject(wrappedValue: TeamAvatarEditViewModel(teamId: teamId, style: style, teamType: teamType))
     self.style = style
     self.token = token ?? (style == .fun ? FunTeamThemeToken.default : NormalTeamThemeToken.default)
     self.onSaved = onSaved
+    self.onBack = onBack
   }
 
   public var body: some View {
@@ -33,7 +36,7 @@ public struct TeamAvatarEditView: View {
           title: NETeamUIKitSwiftUIBundle.localized(NETeamLocalizableKey.modifyHeadImage, value: "Modify Avatar"),
           token: token,
           backAction: {
-            dismiss()
+            if let onBack { onBack() } else { dismiss() }
           },
           trailingAction: viewModel.state.canEdit ? NETeamCommonPresentation.textNavigationAction(
             id: "save",

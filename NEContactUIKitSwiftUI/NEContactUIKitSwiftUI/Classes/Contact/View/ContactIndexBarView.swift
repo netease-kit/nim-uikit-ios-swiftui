@@ -5,17 +5,21 @@
 import SwiftUI
 
 public struct ContactIndexBarView: View {
+  /// 索引条占用的右侧轨道宽度。列表内容需要让出同样宽度，
+  /// 与 Swift UIKit 原生 section index 的 16pt 轨道保持一致。
+  public static let laneWidth: CGFloat = 16
+
   var titles: [String]
   var token: ContactThemeToken
   var onSelect: (String) -> Void
 
   public var body: some View {
-    VStack(spacing: 2) {
+    VStack(spacing: Metrics.itemSpacing) {
       ForEach(Array(titles.enumerated()), id: \.element) { _, title in
         Text(title)
           .font(.system(size: token.indexFontSize, weight: .medium))
           .foregroundColor(token.secondaryTextColor)
-          .frame(width: Metrics.width, height: Metrics.itemHeight)
+          .frame(width: Self.laneWidth, height: Metrics.itemHeight)
           .contentShape(Rectangle())
           .onTapGesture {
             onSelect(title)
@@ -33,7 +37,6 @@ public struct ContactIndexBarView: View {
   }
 
   private enum Metrics {
-    static let width: CGFloat = 18
     static let itemHeight: CGFloat = 14
     static let itemSpacing: CGFloat = 2
     static let verticalPadding: CGFloat = 6

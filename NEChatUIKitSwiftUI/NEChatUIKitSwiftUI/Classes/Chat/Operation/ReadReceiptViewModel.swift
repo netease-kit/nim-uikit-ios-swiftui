@@ -30,6 +30,33 @@ public struct ReadReceiptSectionState: Identifiable, Equatable {
   }
 }
 
+/// The existing three repository calls, bound once by the public initializer.
+/// Exact and legacy sources share these request boundaries and result handling.
+struct ChatReadReceiptRequests {
+  typealias MessagesCompletion = ([V2NIMMessage]?, NSError?) -> Void
+  typealias P2PCompletion = (V2NIMP2PMessageReadReceipt?, NSError?) -> Void
+  typealias TeamCompletion = (V2NIMTeamMessageReadReceiptDetail?, NSError?) -> Void
+  let messages: ([String], @escaping MessagesCompletion) -> Void
+  let p2p: (String, @escaping P2PCompletion) -> Void
+  let team: (V2NIMMessage, Set<String>, @escaping TeamCompletion) -> Void
+
+  init(messages: @escaping ([String], @escaping MessagesCompletion) -> Void,
+       p2p: @escaping (String, @escaping P2PCompletion) -> Void,
+       team: @escaping (V2NIMMessage, Set<String>, @escaping TeamCompletion) -> Void) {
+    self.messages = messages
+    self.p2p = p2p
+    self.team = team
+  }
+
+  init(chatRepo: ChatRepo) {
+    messages = { ids, completion in chatRepo.getMessageListByIds(ids, completion) }
+    p2p = { conversation, completion in chatRepo.getP2PMessageReceipt(conversationId: conversation, completion) }
+    team = { message, members, completion in
+      chatRepo.getTeamMessageReceiptDetail(message: message, memberAccountIds: members, completion)
+    }
+  }
+}
+
 @MainActor
 public final class ReadReceiptViewModel: ObservableObject {
   @Published public private(set) var phase: NEChatKitLoadPhase = .idle
@@ -39,20 +66,43 @@ public final class ReadReceiptViewModel: ObservableObject {
 
   private let messageId: String
   private let teamMemberAccountIds: Set<String>
-  private let chatRepo: ChatRepo
+  private let requests: ChatReadReceiptRequests
+  private enum ExactSource { case message(V2NIMMessage), missing }
+  private var exactSource: ExactSource?
   private let memberProvider: ChatReadReceiptMemberProviding
   private let networkOperationGuard: () -> Bool
 
-  public init(messageId: String,
+  public convenience init(messageId: String,
               teamMemberAccountIds: Set<String> = [],
               chatRepo: ChatRepo = .shared,
               memberProvider: ChatReadReceiptMemberProviding = ChatReadReceiptMemberProvider.chatKitDefault,
               networkOperationGuard: @escaping () -> Bool = { true }) {
+    self.init(messageId: messageId, teamMemberAccountIds: teamMemberAccountIds,
+              requests: ChatReadReceiptRequests(chatRepo: chatRepo), memberProvider: memberProvider,
+              networkOperationGuard: networkOperationGuard)
+  }
+
+  init(messageId: String, teamMemberAccountIds: Set<String> = [],
+       requests: ChatReadReceiptRequests,
+       memberProvider: ChatReadReceiptMemberProviding = ChatReadReceiptMemberProvider.chatKitDefault,
+       networkOperationGuard: @escaping () -> Bool = { true }) {
     self.messageId = messageId
     self.teamMemberAccountIds = teamMemberAccountIds
-    self.chatRepo = chatRepo
+    self.requests = requests
     self.memberProvider = memberProvider
     self.networkOperationGuard = networkOperationGuard
+  }
+
+  static func makeForExactMessage(_ message: V2NIMMessage?,
+                                  teamMemberAccountIds: Set<String> = [],
+                                  requests: ChatReadReceiptRequests = ChatReadReceiptRequests(chatRepo: .shared),
+                                  memberProvider: ChatReadReceiptMemberProviding = ChatReadReceiptMemberProvider.chatKitDefault,
+                                  networkOperationGuard: @escaping () -> Bool = { true }) -> ReadReceiptViewModel {
+    let model = ReadReceiptViewModel(messageId: "", teamMemberAccountIds: teamMemberAccountIds,
+                                     requests: requests, memberProvider: memberProvider,
+                                     networkOperationGuard: networkOperationGuard)
+    model.exactSource = message.map(ExactSource.message) ?? .missing
+    return model
   }
 
   public func load() {
@@ -66,7 +116,15 @@ public final class ReadReceiptViewModel: ObservableObject {
     }
     phase = .loading
 
-    chatRepo.getMessageListByIds([messageId]) { [weak self] messages, error in
+    if let exactSource {
+      switch exactSource {
+      case let .message(message): loadReceipt(message)
+      case .missing: applyMissingMessage()
+      }
+      return
+    }
+
+    requests.messages([messageId]) { [weak self] messages, error in
       if let error {
         Task { @MainActor in
           self?.applyFailure(error)
@@ -76,18 +134,23 @@ public final class ReadReceiptViewModel: ObservableObject {
 
       guard let message = messages?.first else {
         Task { @MainActor in
-          self?.phase = .empty
-          self?.summary = NEChatUIKitSwiftUIBundle.localized("chat_message_not_found", value: "Message not found")
+          self?.applyMissingMessage()
         }
         return
       }
 
-      if message.conversationType == .CONVERSATION_TYPE_TEAM {
-        self?.loadTeamReceipt(message)
-      } else {
-        self?.loadP2PReceipt(message)
-      }
+      self?.loadReceipt(message)
     }
+  }
+
+  private func applyMissingMessage() {
+    phase = .empty
+    summary = NEChatUIKitSwiftUIBundle.localized("chat_message_not_found", value: "Message not found")
+  }
+
+  private func loadReceipt(_ message: V2NIMMessage) {
+    if message.conversationType == .CONVERSATION_TYPE_TEAM { loadTeamReceipt(message) }
+    else { loadP2PReceipt(message) }
   }
 
   public func consumeToast(_ toast: ChatToastState) {
@@ -98,7 +161,7 @@ public final class ReadReceiptViewModel: ObservableObject {
   }
 
   private func loadP2PReceipt(_ message: V2NIMMessage) {
-    chatRepo.getP2PMessageReceipt(conversationId: message.conversationId ?? "") { [weak self] receipt, error in
+    requests.p2p(message.conversationId ?? "") { [weak self] receipt, error in
       Task { @MainActor in
         if let error {
           self?.applyFailure(error)
@@ -116,7 +179,7 @@ public final class ReadReceiptViewModel: ObservableObject {
   }
 
   private func loadTeamReceipt(_ message: V2NIMMessage) {
-    chatRepo.getTeamMessageReceiptDetail(message: message, memberAccountIds: teamMemberAccountIds) { [weak self] detail, error in
+    requests.team(message, teamMemberAccountIds) { [weak self] detail, error in
       Task { @MainActor in
         if let error {
           self?.applyFailure(error)

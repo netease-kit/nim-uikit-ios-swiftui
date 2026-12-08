@@ -7,8 +7,6 @@ import CoreGraphics
 
 public enum NEChatUIKitSwiftUIConstants {
   public static let moduleName = "NEChatUIKitSwiftUI"
-  public static let telemetryComponentName = "ChatUIKitSwiftUI"
-  public static let telemetryLanguage = "swiftui"
   public static let aiSearchPluginServiceName = "NEAISearchKit"
   public static let defaultHistoryPageSize = 100
   public static let inputMinHeight: CGFloat = 40

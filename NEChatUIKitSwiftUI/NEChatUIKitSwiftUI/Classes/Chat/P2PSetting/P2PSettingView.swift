@@ -3,12 +3,13 @@
 // found in the LICENSE file.
 
 import NEChatKit
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import NIMSDK
 import SwiftUI
 
 public struct P2PSettingView: View {
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.neAdaptiveNavigationContext) private var navigationContext
   @StateObject private var viewModel: P2PSettingViewModel
   @State private var pushedRoute: P2PSettingRoute?
   private let token: ChatThemeToken
@@ -21,6 +22,7 @@ public struct P2PSettingView: View {
   private let canCopy: (MessageRowState) -> Bool
   private let canForward: (MessageRowState) -> Bool
   private let onBack: (() -> Void)?
+  private let ownedLifetime: P2PSettingPageLifetime?
 
   @MainActor
   public init(context: ChatSessionContext,
@@ -38,7 +40,31 @@ public struct P2PSettingView: View {
                 NEChatUIKitSwiftUIClient.shared.router.enqueue(.teamChat(context))
               },
               onBack: (() -> Void)? = nil) {
-    _viewModel = StateObject(wrappedValue: P2PSettingViewModel(
+    self.init(context: context, config: config, token: token,
+      onPinMessageSelect: onPinMessageSelect, onOpenUtilityMessageContent: onOpenUtilityMessageContent,
+      onCopy: onCopy, onForward: onForward, onForwardMessage: onForwardMessage,
+      canCopy: canCopy, canForward: canForward, networkOperationGuard: networkOperationGuard,
+      onOpenTeamChat: onOpenTeamChat, onBack: onBack, ownedLifetime: nil)
+  }
+
+  @MainActor
+  init(context: ChatSessionContext,
+              config: ChatSwiftUIConfig,
+              token: ChatThemeToken? = nil,
+              onPinMessageSelect: ((PinMessageSelection) -> Void)? = nil,
+              onOpenUtilityMessageContent: ((MessageRowState) -> Void)? = nil,
+              onCopy: @escaping (MessageRowState) -> Void = { _ in },
+              onForward: @escaping (MessageRowState) -> Void = { _ in },
+              onForwardMessage: ((MessageRowState, V2NIMMessage?) -> Void)? = nil,
+              canCopy: @escaping (MessageRowState) -> Bool = { _ in false },
+              canForward: @escaping (MessageRowState) -> Bool = { _ in false },
+              networkOperationGuard: @escaping () -> Bool = { true },
+              onOpenTeamChat: @escaping (ChatSessionContext) -> Void = { context in
+                NEChatUIKitSwiftUIClient.shared.router.enqueue(.teamChat(context))
+              },
+              onBack: (() -> Void)? = nil,
+              ownedLifetime: P2PSettingPageLifetime?) {
+    _viewModel = StateObject(wrappedValue: ownedLifetime?.viewModel ?? P2PSettingViewModel(
       context: context,
       config: config,
       networkOperationGuard: networkOperationGuard,
@@ -54,9 +80,23 @@ public struct P2PSettingView: View {
     self.canCopy = canCopy
     self.canForward = canForward
     self.onBack = onBack
+    self.ownedLifetime = ownedLifetime
   }
 
+  @ViewBuilder
   public var body: some View {
+    if let ownedLifetime, let source = ownedLifetime.discussSelectionSource {
+      P2PSettingDiscussSelectionHost(source: source,
+        pageOccurrenceID: ownedLifetime.occurrenceID,
+        navigationContext: selectionNavigationContext) {
+          settingsContent
+        }
+    } else {
+      settingsContent
+    }
+  }
+
+  private var settingsContent: some View {
     ZStack {
       settingPageBackground
         .ignoresSafeArea()
@@ -77,10 +117,14 @@ public struct P2PSettingView: View {
     }
     .navigationBarBackButtonHidden(true)
     .toolbar(.hidden, for: .navigationBar)
-    .onAppear { viewModel.onAppear() }
-    .onDisappear { viewModel.onDisappear() }
+    .onAppear {
+      if let ownedLifetime { ownedLifetime.setPresented(pushedRoute == nil) }
+      else { viewModel.onAppear() }
+    }
+    .onDisappear { if ownedLifetime == nil { viewModel.onDisappear() } }
+    .onChange(of: pushedRoute?.id) { _ in ownedLifetime?.setPresented(pushedRoute == nil) }
     .navigationDestination(isPresented: pushedRouteIsPresentedBinding) {
-      pushedRouteDestination
+      pushedRouteDestination.neAdaptiveChildNavigationPage()
     }
     .onChange(of: viewModel.state.route?.id) { _ in
       syncRoutePresentation()
@@ -102,6 +146,21 @@ public struct P2PSettingView: View {
     }
   }
 
+  private var selectionNavigationContext: NEAdaptiveNavigationContext? {
+    guard var context = navigationContext else { return nil }
+    context.depth += 1
+    return context
+  }
+
+  private func createDiscuss() {
+    guard let ownedLifetime else { viewModel.createDiscuss(); return }
+    viewModel.createDiscuss(beginPresentation: {
+      ownedLifetime.capture()
+    }, pageOccurrenceID: ownedLifetime.occurrenceID,
+    ownedSelectionHandler: ownedLifetime.actions.discussSelectionHandler,
+    openOwned: ownedLifetime.actions.openCreatedDiscussion)
+  }
+
   @ViewBuilder
   private var content: some View {
     switch viewModel.state.phase {
@@ -116,7 +175,7 @@ public struct P2PSettingView: View {
         VStack(spacing: 12) {
           if let snapshot = viewModel.state.snapshot {
             P2PSettingHeaderView(snapshot: snapshot, token: token) {
-              viewModel.createDiscuss()
+              createDiscuss()
             }
           }
           VStack(spacing: 0) {
@@ -349,7 +408,7 @@ public struct P2PSettingView: View {
   }
 
   private var rowDividerLeadingInset: CGFloat {
-    token.styleMode == .fun ? 16 : 36
+    16
   }
 
   private var settingPageBackground: Color {
@@ -358,6 +417,90 @@ public struct P2PSettingView: View {
 
   private var settingNavigationBackground: Color {
     token.panelItemBackground
+  }
+}
+
+/// Installed inside the actual Settings destination. NavigationStack can
+/// retain this view while it directly observes the original service publisher.
+@MainActor
+struct P2PSettingDiscussSelectionHost<Content: View>: View {
+  @ObservedObject var source: NEChatOwnedDiscussSelectionSource
+  let pageOccurrenceID: UUID
+  let navigationContext: NEAdaptiveNavigationContext?
+  let content: Content
+
+  init(source: NEChatOwnedDiscussSelectionSource, pageOccurrenceID: UUID,
+       navigationContext: NEAdaptiveNavigationContext?, @ViewBuilder content: () -> Content) {
+    self.source = source
+    self.pageOccurrenceID = pageOccurrenceID
+    self.navigationContext = navigationContext
+    self.content = content()
+  }
+
+  var body: some View {
+    let child = source.child(for: pageOccurrenceID)
+    return content.navigationDestination(isPresented: Binding(
+      get: { child != nil },
+      set: { if !$0 { child?.cancel() } }
+    )) {
+      if let child {
+        child.content
+          .id(child.id)
+          .neAdaptiveChildNavigationPage()
+          .neAdaptivePageLifecycleScope(nil)
+          .neAdaptivePageSourceActions(nil)
+          .neChatOwnedPresentationActions(nil)
+          .environment(\.neCommonLocalBackAction, child.cancel)
+      }
+    }
+  }
+}
+
+/// Delivery for one accepted local route; the existing source registry decides
+/// validity. A discuss selection child does not retire its Settings operation.
+@MainActor
+final class P2PSettingPageLifetime {
+  let occurrenceID = UUID()
+  let viewModel: P2PSettingViewModel
+  let actions: NEChatOwnedPresentationActions
+  let discussSelectionSource: NEChatOwnedDiscussSelectionSource?
+  private let sourceActions: NEAdaptivePageSourceActions
+  private let isCurrentPage: (UUID) -> Bool
+  private var presented = false
+  private var retired = false
+
+  init(viewModel: P2PSettingViewModel, actions: NEChatOwnedPresentationActions,
+       sourceActions: NEAdaptivePageSourceActions,
+       isCurrentPage: @escaping (UUID) -> Bool) {
+    self.viewModel = viewModel; self.actions = actions; self.sourceActions = sourceActions
+    self.isCurrentPage = isCurrentPage
+    self.discussSelectionSource = actions.discussSelectionSource
+  }
+
+  func setPresented(_ value: Bool) {
+    guard !retired, value != presented else { return }
+    if value { guard isCurrentPage(occurrenceID) else { return } }
+    presented = value
+    if value {
+      viewModel.onAppear()
+      sourceActions.appear(occurrenceID)
+    } else {
+      sourceActions.hide(occurrenceID)
+      viewModel.onDisappear()
+    }
+  }
+
+  func capture() -> NEAdaptivePresentationSource? {
+    guard !retired, presented, isCurrentPage(occurrenceID) else { return nil }
+    return sourceActions.capture(occurrenceID)
+  }
+
+  func retire() {
+    guard !retired else { return }
+    setPresented(false)
+    retired = true
+    (actions.discussSelectionHandler as? ChatP2PDiscussOwnedSelectionHandling)?
+      .cancelDiscussMembers(pageOccurrenceID: occurrenceID)
   }
 }
 
@@ -414,7 +557,7 @@ private struct P2PSettingHeaderView: View {
         initials: snapshot.shortName,
         token: token,
         size: avatarSize,
-        cornerRadius: avatarSize / 2,
+        cornerRadius: normalAvatarCornerRadius,
         hashID: snapshot.accountId
       )
 
@@ -477,6 +620,13 @@ private struct P2PSettingHeaderView: View {
   private var discussAvatarCornerRadius: CGFloat {
     token.styleMode == .normal ? 21 : token.controlCornerRadius / 2
   }
+
+  private var normalAvatarCornerRadius: CGFloat {
+    if token.styleMode == .fun {
+      return 4
+    }
+    return IMKitConfigCenter.shared.enableTeam ? 21 : avatarSize / 2
+  }
 }
 
 private struct P2PSettingRowView: View {
@@ -534,14 +684,14 @@ private struct P2PSettingRowView: View {
   }
 
   private var leadingInset: CGFloat {
-    token.styleMode == .fun ? 16 : 36
+    16
   }
 
   private var arrowTrailingInset: CGFloat {
-    token.styleMode == .fun ? 20 : 36
+    token.styleMode == .fun ? 20 : 16
   }
 
   private var switchTrailingInset: CGFloat {
-    token.styleMode == .fun ? 14 : 36
+    token.styleMode == .fun ? 14 : 16
   }
 }

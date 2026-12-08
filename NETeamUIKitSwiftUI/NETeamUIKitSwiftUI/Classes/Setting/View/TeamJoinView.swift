@@ -3,11 +3,13 @@
 // found in the LICENSE file.
 
 import NEChatKit
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import SwiftUI
 
 public struct TeamJoinView: View {
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.neCommonLocalBackAction) private var localBackAction
+  @Environment(\.neAdaptiveNavigationContext) private var navigationContext
   @StateObject private var viewModel: TeamJoinViewModel
   @State private var pushedRoute: NETeamSwiftUIRoute?
   private let token: NETeamThemeToken
@@ -34,7 +36,7 @@ public struct TeamJoinView: View {
           title: NETeamUIKitSwiftUIBundle.localized(NETeamLocalizableKey.joinTeam, value: "Join Team"),
           token: token,
           backAction: {
-            dismiss()
+            if let localBackAction { localBackAction() } else { dismiss() }
           },
           showsSeparator: false
         )
@@ -51,6 +53,8 @@ public struct TeamJoinView: View {
     .toolbar(.hidden, for: .navigationBar)
     .navigationDestination(isPresented: pushedRouteIsPresentedBinding) {
       pushedRouteDestination
+        .neAdaptiveChildNavigationPage()
+        .environment(\.neCommonLocalBackAction, nil)
     }
     .onChange(of: viewModel.state.route?.id) { _ in
       syncRoutePresentation()
@@ -61,6 +65,13 @@ public struct TeamJoinView: View {
       topPadding: 10,
       onDismiss: { _ in viewModel.consumeToast() }
     )
+    .neAdaptiveNavigationPage(activeNavigationContext)
+  }
+
+  private var activeNavigationContext: NEAdaptiveNavigationContext? {
+    var context = navigationContext
+    context?.isPresented = navigationContext?.isPresented == true && pushedRoute == nil
+    return context
   }
 
   private var searchField: some View {

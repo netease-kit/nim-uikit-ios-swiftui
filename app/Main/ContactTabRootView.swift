@@ -34,16 +34,16 @@ struct ContactTabRootView: View {
                 ) {
                     switch environment.themeMode {
                     case .normal:
-                        NormalContactListView(
+                        DemoContactRootContent(
                             viewModel: ContactListViewModel(
                                 config: ContactSwiftUIConfigCenter.shared.config.resolvingStyle(.normal)
-                            )
+                            ), style: .normal
                         )
                     case .fun:
-                        FunContactListView(
+                        DemoContactRootContent(
                             viewModel: ContactListViewModel(
                                 config: ContactSwiftUIConfigCenter.shared.config.resolvingStyle(.fun)
-                            )
+                            ), style: .fun
                         )
                     }
                 }

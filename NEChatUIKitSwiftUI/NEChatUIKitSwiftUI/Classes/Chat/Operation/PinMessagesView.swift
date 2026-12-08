@@ -4,7 +4,7 @@
 
 import Foundation
 import NEChatKit
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import NIMSDK
 import SwiftUI
 
@@ -85,7 +85,7 @@ public struct PinMessagesView: View {
                 selectContent(row)
               },
               onMore: {
-                pendingOperationRow = row
+                presentOperationMenu(for: row)
               },
               onOpenURL: { url, displayText in
                 onOpenURL(url, displayText, .textPreview, row)
@@ -137,13 +137,16 @@ public struct PinMessagesView: View {
       }
       self.pendingOperationRow = nil
     }
-    .neCommonConfirmationDialog(
-      operationDialogState,
-      onAction: handleOperationDialogAction,
-      onDismiss: {
-        pendingOperationRow = nil
+    .overlay {
+      if let dialog = operationDialogState, token.styleMode == .fun {
+        ChatActionSheetView(
+          actions: dialog.actions,
+          token: token,
+          onSelect: handleOperationDialogAction,
+          onCancel: { pendingOperationRow = nil }
+        )
       }
-    )
+    }
   }
 
   private var cardHorizontalInset: CGFloat {
@@ -216,9 +219,24 @@ public struct PinMessagesView: View {
   }
 
   private var operationDialogState: NECommonDialogState? {
-    guard let row = pendingOperationRow else {
-      return nil
+    pendingOperationRow.flatMap(operationDialog(for:))
+  }
+
+  /// 普通皮肤用系统 UIAlertController，Fun 皮肤用底部白色面板。
+  private func presentOperationMenu(for row: MessageRowState) {
+    guard let dialog = operationDialog(for: row) else { return }
+    if token.styleMode == .normal {
+      ChatSystemActionSheet.present(
+        actions: dialog.actions,
+        onSelect: { action in handleOperationDialogAction(action, for: row) },
+        onCancel: {}
+      )
+    } else {
+      pendingOperationRow = row
     }
+  }
+
+  private func operationDialog(for row: MessageRowState) -> NECommonDialogState? {
     var actions = [
       NECommonDialogAction(
         id: "unpin",
@@ -262,6 +280,10 @@ public struct PinMessagesView: View {
       return
     }
     pendingOperationRow = nil
+    handleOperationDialogAction(action, for: row)
+  }
+
+  private func handleOperationDialogAction(_ action: NECommonDialogAction, for row: MessageRowState) {
     switch action.id {
     case "unpin":
       viewModel.removePin(row: row)
@@ -618,7 +640,7 @@ private struct PinMessageCardView: View {
       if let downloadProgress {
         MessageDownloadProgressView(progress: downloadProgress, token: token)
       } else {
-        Image("video_play", bundle: NECommonUIKitSwiftUIBundle.bundle)
+        Image("video_play", bundle: NEBaseUIKitSwiftUIBundle.bundle)
           .resizable()
           .scaledToFit()
           .frame(width: 60, height: 60)
@@ -1013,7 +1035,7 @@ private struct PinMessageCardView: View {
 
   private func pinMediaPlaceholder(label: String) -> some View {
     Image(NEChatCommonPresentation.mediaPlaceholderImageName(token: token),
-          bundle: NECommonUIKitSwiftUIBundle.bundle)
+          bundle: NEBaseUIKitSwiftUIBundle.bundle)
       .renderingMode(.original)
       .resizable()
       .scaledToFit()

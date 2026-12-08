@@ -6,8 +6,6 @@ import Foundation
 
 enum NETeamUIKitSwiftUIConstants {
   static let moduleName = "NETeamUIKitSwiftUI"
-  static let telemetryComponentName = "TeamUIKitSwiftUI"
-  static let telemetryLanguage = "swiftui"
 }
 
 enum NETeamLocalizableKey {

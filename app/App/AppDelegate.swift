@@ -4,7 +4,7 @@
 
 import NEChatKit
 import NEChatUIKitSwiftUI
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import NERtcCallKit
 import NERtcCallUIKit
 import NIMSDK
@@ -13,10 +13,10 @@ import PushKit
 import UIKit
 import UserNotifications
 
-class AppDelegate: NSObject, UIApplicationDelegate, NERecordProvider {
+class AppDelegate: NSObject, UIApplicationDelegate {
     static weak var active: AppDelegate?
     private static var pendingPushUserInfos = [[String: Any]]()
-    private var pushRegistry: PKPushRegistry?
+    private var voipPushRegistry: PKPushRegistry?
 
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
@@ -62,12 +62,9 @@ class AppDelegate: NSObject, UIApplicationDelegate, NERecordProvider {
         option.pkCername = AppKey.pkCerName
 
         let v2Option = V2NIMSDKOption()
-        // Must use the same NEChatKit key written by the setting page. The
-        // previous literal was a different key, so the SDK always restarted
-        // in local-conversation mode.
-        v2Option.enableV2CloudConversation = UserDefaults.standard.value(forKey: keyEnableCloudConversation) as? Bool ?? false
+        let userDefaults = UserDefaults.standard
+        v2Option.enableV2CloudConversation = userDefaults.value(forKey: keyEnableCloudConversation) as? Bool ?? false
 
-        IMKitClient.instance.config.fcsEnable = false
         IMKitClient.instance.config.shouldSyncStickTopSessionInfos = true
         IMKitClient.instance.config.teamReceiptEnabled = true
         IMKitClient.instance.config.shouldSyncUnreadCount = true
@@ -87,25 +84,23 @@ class AppDelegate: NSObject, UIApplicationDelegate, NERecordProvider {
     }
 
     private func setupCallUIKit() {
-      let setupConfig = NESetupConfig(appkey: ServerConfig.getAppkey())
-      NECallEngine.sharedInstance().setup(setupConfig)
-      NECallEngine.sharedInstance().setTimeout(30)
-      NECallEngine.sharedInstance().setCall(self)
-      
-      let uiConfig = NECallUIKitConfig()
-      NERtcCallUIKit.sharedInstance().setup(with: uiConfig)
-      
-      let registry = PKPushRegistry(queue: DispatchQueue.global())
-      registry.delegate = self
-      registry.desiredPushTypes = [PKPushType.voIP]
-      DispatchQueue.main.async {
-        self.pushRegistry = registry
-      }
+        let setupConfig = NESetupConfig(appkey: ServerConfig.getAppkey())
+        NECallEngine.sharedInstance().setup(setupConfig)
+        NECallEngine.sharedInstance().setTimeout(30)
+
+        let uiConfig = NECallUIKitConfig()
+        NERtcCallUIKit.sharedInstance().setup(with: uiConfig)
+
+        if voipPushRegistry == nil {
+            let pushRegistry = PKPushRegistry(queue: DispatchQueue.global())
+            pushRegistry.delegate = self
+            pushRegistry.desiredPushTypes = [PKPushType.voIP]
+            voipPushRegistry = pushRegistry
+        }
 
         Router.shared.register(CallViewRouter) { param in
-            NotificationCenter.default.post(name: .neChatMediaPlaybackShouldStop, object: nil)
             if NEChatDetectNetworkTool.shareInstance.manager?.isReachable == false {
-                NotificationCenter.default.post(name: .appToast, object: localizable("network_error"))
+                NotificationCenter.default.post(name: .appToast, object: NEBaseUIKitSwiftUI.commonLocalizable("network_error", fallback: "Network error"))
                 return
             }
 
@@ -113,30 +108,9 @@ class AppDelegate: NSObject, UIApplicationDelegate, NERecordProvider {
             callParam.remoteUserAccid = param["remoteUserAccid"] as? String ?? ""
             callParam.remoteShowName = param["remoteShowName"] as? String ?? ""
             callParam.remoteAvatar = param["remoteAvatar"] as? String ?? ""
-            if (param["type"] as? NSNumber)?.intValue == 1 {
-                callParam.callType = .audio
-            } else {
-                callParam.callType = .video
-            }
-
+            callParam.callType = (param["type"] as? NSNumber)?.intValue == 1 ? .audio : .video
             NERtcCallUIKit.sharedInstance().call(with: callParam)
         }
-    }
-
-    func onRecordSend(_ config: NERecordConfig) {
-        if NEChatDetectNetworkTool.shareInstance.manager?.isReachable == false,
-           NECallEngine.sharedInstance().callStatus == .calling {
-            return
-        }
-
-        guard let conversationId = V2NIMConversationIdUtil.p2pConversationId(config.accId) else {
-            return
-        }
-        let message = ChatRepo.shared.makeCallMessage(
-            type: Int(config.callType.rawValue),
-            status: Int(config.callState.rawValue)
-        )
-        ChatRepo.shared.sendMessage(message: message, conversationId: conversationId) { _, _, _ in }
     }
 
     // MARK: - APNs
@@ -196,6 +170,49 @@ class AppDelegate: NSObject, UIApplicationDelegate, NERecordProvider {
         let userInfos = Self.pendingPushUserInfos
         Self.pendingPushUserInfos.removeAll()
         userInfos.forEach { pushToChat($0) }
+    }
+}
+
+// MARK: - PKPushRegistryDelegate
+
+extension AppDelegate: PKPushRegistryDelegate {
+    func pushRegistry(_ registry: PKPushRegistry,
+                      didUpdate pushCredentials: PKPushCredentials,
+                      for type: PKPushType) {
+        guard !pushCredentials.token.isEmpty else {
+            return
+        }
+        NIMSDK.shared().updatePushKitToken(pushCredentials.token)
+    }
+
+    func pushRegistry(_ registry: PKPushRegistry,
+                      didReceiveIncomingPushWith payload: PKPushPayload,
+                      for type: PKPushType,
+                      completion: @escaping () -> Void) {
+        guard payload.dictionaryPayload["nim"] != nil else {
+            completion()
+            return
+        }
+
+        let param = NECallSystemIncomingCallParam()
+        param.payload = payload.dictionaryPayload
+        if #available(iOS 17.4, *) {
+            NECallEngine.sharedInstance().reportIncomingCall(
+                with: param,
+                acceptCompletion: { error, _ in
+                    if let error {
+                        print("lck accept failed \(error.localizedDescription)")
+                    }
+                },
+                hangupCompletion: { error in
+                    if let error {
+                        print("lck hangup error \(error.localizedDescription)")
+                    }
+                },
+                muteCompletion: nil
+            )
+        }
+        completion()
     }
 }
 
@@ -395,10 +412,6 @@ extension AppDelegate: AIUserAgentProvider {
     func getAITranslateUser(_ users: [V2NIMAIUser]) -> V2NIMAIUser? {
         users.first { $0.accountId == "translation" }
     }
-
-    func getAITranslateLangs(_ users: [V2NIMAIUser]) -> [String] {
-        ChatSwiftUIConfig.defaultInputTranslationLanguages().map(\.code)
-    }
 }
 
 // MARK: - NEIMKitClientListener
@@ -406,14 +419,12 @@ extension AppDelegate: AIUserAgentProvider {
 extension AppDelegate: NEIMKitClientListener {
     func onLoginFailed(_ error: V2NIMError) {
         if error.code == userBannedCode {
-            NotificationCenter.default.post(name: .appToast, object: localizable("account_forbidden"))
             NotificationCenter.default.post(name: .logout, object: nil)
         }
     }
 
     func onKickedOffline(_ detail: V2NIMKickedOfflineDetail) {
         if detail.reason == .KICKED_OFFLINE_REASON_SERVER {
-            NotificationCenter.default.post(name: .appToast, object: localizable("account_kicked_offline"))
             NotificationCenter.default.post(name: .logout, object: nil)
         }
     }
@@ -467,46 +478,5 @@ extension AppDelegate: UNUserNotificationCenterDelegate {
         default:
             break
         }
-    }
-}
-
-// MARK: - PKPushRegistryDelegate
-
-extension AppDelegate: PKPushRegistryDelegate {
-    func pushRegistry(_ registry: PKPushRegistry,
-                      didUpdate pushCredentials: PKPushCredentials,
-                      for type: PKPushType) {
-        guard !pushCredentials.token.isEmpty else {
-            return
-        }
-        NIMSDK.shared().updatePushKitToken(pushCredentials.token)
-    }
-
-    func pushRegistry(_ registry: PKPushRegistry,
-                      didReceiveIncomingPushWith payload: PKPushPayload,
-                      for type: PKPushType,
-                      completion: @escaping () -> Void) {
-        guard payload.dictionaryPayload["nim"] != nil else {
-            completion()
-            return
-        }
-
-        let param = NECallSystemIncomingCallParam()
-        param.payload = payload.dictionaryPayload
-        NotificationCenter.default.post(name: .neChatMediaPlaybackShouldStop, object: nil)
-
-        if #available(iOS 17.4, *) {
-            NECallEngine.sharedInstance().reportIncomingCall(with: param) { error, _ in
-                if let error {
-                    NEChatSwiftUILogger.log("callkit incoming accept failed: \(error.localizedDescription)")
-                }
-            } hangupCompletion: { error in
-                if let error {
-                    NEChatSwiftUILogger.log("callkit incoming hangup failed: \(error.localizedDescription)")
-                }
-            }
-        }
-
-        completion()
     }
 }

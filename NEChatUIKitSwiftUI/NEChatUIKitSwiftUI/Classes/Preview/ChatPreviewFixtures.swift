@@ -330,15 +330,6 @@ public enum ChatPreviewFixtures {
         lastErrorMessage: "Network waiting"
       ),
       topic: ChatTopicState(title: "Topic Preview", isRemoved: false),
-      inputTranslation: ChatInputTranslationState(
-        selectedLanguage: "English",
-        languages: [
-          ChatTranslationLanguageState(code: "English", title: "English"),
-          ChatTranslationLanguageState(code: "Japanese", title: "Japanese"),
-        ],
-        phase: .translated,
-        translatedText: "Translated fixture message"
-      ),
       forwardSheet: ChatForwardSheetState(
         request: ChatForwardRequest(
           context: context,

@@ -2,13 +2,15 @@
 // Use of this source code is governed by a MIT license that can be
 // found in the LICENSE file.
 
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import NEChatKit
 import NEChatUIKitSwiftUI
 import SwiftUI
 
 public struct ContactSelectionView: View {
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.neCommonLocalBackAction) private var localBackAction
+  @Environment(\.neAdaptiveViewport) private var adaptiveViewport
   @StateObject private var viewModel: ContactSelectionViewModel
   private let token: ContactThemeToken
   private let dismissOnComplete: Bool
@@ -31,7 +33,8 @@ public struct ContactSelectionView: View {
         token: token,
         doneTitle: doneTitle,
         isDoneEnabled: viewModel.isDoneEnabled,
-        onBack: { dismiss() },
+        hidesControls: usesRailActions,
+        onBack: { if let localBackAction { localBackAction() } else { dismiss() } },
         onDone: {
           if let result = viewModel.makeResult() {
             onComplete(result)
@@ -59,7 +62,12 @@ public struct ContactSelectionView: View {
     .background(token.pageBackground.ignoresSafeArea())
     .navigationBarBackButtonHidden(true)
     .toolbar(.hidden, for: .navigationBar)
-    .onAppear { viewModel.onAppear() }
+    .onAppear {
+      viewModel.onAppear()
+      syncRailActions()
+    }
+    .onChange(of: viewModel.isDoneEnabled) { _ in syncRailActions() }
+    .onDisappear { NEAdaptiveRailHeaderActionCenter.shared.clear(owner: "contactSelection") }
     .neCommonTransientOverlay(viewModel.toast, placement: .top, topPadding: 52, onDismiss: { viewModel.consumeToast($0) }) { toast in
       Text(toast.message)
         .font(.system(size: 14))
@@ -68,6 +76,27 @@ public struct ContactSelectionView: View {
         .padding(.vertical, 9)
         .background(Color.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
+  }
+
+  /// 折叠屏双屏：返回/确定交给侧栏，页内不再重复。
+  private var usesRailActions: Bool { adaptiveViewport != nil }
+
+  private func syncRailActions() {
+    guard usesRailActions else {
+      NEAdaptiveRailHeaderActionCenter.shared.clear(owner: "contactSelection")
+      return
+    }
+    NEAdaptiveRailHeaderActionCenter.shared.set([
+      NEAdaptiveRailHeaderAction(id: "selection.back", title: "", systemImage: "chevron.left") {
+        if let localBackAction { localBackAction() } else { dismiss() }
+      },
+      NEAdaptiveRailHeaderAction(id: "selection.done", title: doneTitle, isEnabled: viewModel.isDoneEnabled) {
+        if let result = viewModel.makeResult() {
+          onComplete(result)
+          if dismissOnComplete { dismiss() }
+        }
+      },
+    ], owner: "contactSelection")
   }
 
   private var selectedStrip: some View {
@@ -88,7 +117,7 @@ public struct ContactSelectionView: View {
   }
 
   private var doneTitle: String {
-    let baseTitle = NECommonUIKitSwiftUIBundle.localized("sure", fallback: "OK")
+    let baseTitle = NEBaseUIKitSwiftUIBundle.localized("sure", fallback: "OK")
     guard viewModel.context.updatesDoneTitleWithCount,
           !viewModel.selectedRows.isEmpty else {
       return baseTitle
@@ -152,10 +181,14 @@ public struct ContactSelectionView: View {
 }
 
 private struct ContactSelectionHeaderView: View {
+  @Environment(\.neAdaptiveNavigationContext) private var navigationContext
+  @Environment(\.neAdaptiveMigratesNavigationControls) private var migratesControls
+  @State private var navigationID = UUID()
   var title: String
   var token: ContactThemeToken
   var doneTitle: String
   var isDoneEnabled: Bool
+  var hidesControls = false
   var onBack: () -> Void
   var onDone: () -> Void
 
@@ -178,7 +211,7 @@ private struct ContactSelectionHeaderView: View {
               .lineLimit(1)
               .frame(width: 60, height: 44, alignment: .leading)
           } else {
-            Image("back_arrow", bundle: NECommonUIKitSwiftUIBundle.bundle)
+            Image("back_arrow", bundle: NEBaseUIKitSwiftUIBundle.bundle)
               .renderingMode(.original)
               .resizable()
               .scaledToFit()
@@ -189,6 +222,9 @@ private struct ContactSelectionHeaderView: View {
         .buttonStyle(.plain)
         .contentShape(Rectangle())
         .accessibilityIdentifier("id.backArrow")
+        .opacity(hidesControls || migratesControls ? 0 : 1)
+        .allowsHitTesting(!(hidesControls || migratesControls))
+        .accessibilityHidden(hidesControls || migratesControls)
 
         Spacer(minLength: 0)
 
@@ -202,11 +238,26 @@ private struct ContactSelectionHeaderView: View {
         }
         .disabled(!isDoneEnabled)
         .buttonStyle(.plain)
+        .opacity(hidesControls || migratesControls ? 0 : 1)
+        .allowsHitTesting(!(hidesControls || migratesControls))
+        .accessibilityHidden(hidesControls || migratesControls)
       }
       .padding(.horizontal, 16)
     }
     .frame(height: 44)
     .background(token.navigationBackground)
+    .neAdaptiveNavigationDescriptor(navigationDescriptor)
+  }
+
+  private var navigationDescriptor: NEAdaptiveNavigationDescriptor? {
+    guard migratesControls, let context = navigationContext else { return nil }
+    let parsed = NEAdaptiveActionTitle(doneTitle)
+    return .init(ownerID: navigationID.uuidString, context: context, title: title,
+      back: .init(label: .init(id: "back", title: ""),
+        accessibilityLabel: NEBaseUIKitSwiftUIBundle.localized("common_back", fallback: "Back"),
+        perform: onBack),
+      actions: [.init(label: .init(id: "contactSelection.confirm", title: parsed.text),
+        badge: parsed.badge, isEnabled: isDoneEnabled, accessibilityLabel: doneTitle, perform: onDone)])
   }
 
   private var doneButtonWidth: CGFloat {

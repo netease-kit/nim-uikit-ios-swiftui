@@ -2,9 +2,10 @@
 // Use of this source code is governed by a MIT license that can be
 // found in the LICENSE file.
 
+import Combine
 import Foundation
 import NEChatKit
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import NIMSDK
 
 private enum AIRobotTextLimit {
@@ -302,7 +303,7 @@ public final class AIRobotRouteViewModel: ObservableObject {
         self.isRefreshingToken = false
 
         if let error {
-          self.applyFailure(error, fallbackKey: "ai_robot_token_refresh_failed", fallbackValue: "Refresh failed. Please try again.")
+          self.applyRobotFailure(error)
           return
         }
 
@@ -344,7 +345,7 @@ public final class AIRobotRouteViewModel: ObservableObject {
         self.isDeletingRobot = false
 
         if let error {
-          self.applyFailure(error, fallbackKey: "ai_robot_delete_failed", fallbackValue: "Delete failed. Please try again.")
+          self.applyRobotFailure(error)
           return
         }
 
@@ -357,10 +358,21 @@ public final class AIRobotRouteViewModel: ObservableObject {
 
   public func bindRobot(bot selectedBot: V2NIMUserAIBot? = nil,
                         onBound: ((V2NIMUserAIBot) -> Void)? = nil) {
+    bindRobot(bot: selectedBot, onBound: onBound, beginPresentation: nil,
+              mayHandleResult: nil, didFinish: nil)
+  }
+
+  func bindRobot(bot selectedBot: V2NIMUserAIBot?,
+                 onBound: ((V2NIMUserAIBot) -> Void)?,
+                 beginPresentation: (() -> Bool)?,
+                 mayHandleResult: (() -> Bool)?,
+                 didFinish: (() -> Void)?) {
     guard !isBindingRobot else {
+      didFinish?()
       return
     }
     guard allowsNetworkOperation() else {
+      didFinish?()
       return
     }
     guard let bot = selectedBot ?? state.route.bot,
@@ -370,23 +382,26 @@ public final class AIRobotRouteViewModel: ObservableObject {
         NEChatUIKitSwiftUIBundle.localized("ai_robot_bind_missing_qrcode", value: "QR code is missing or expired."),
         style: .error
       )
+      didFinish?()
       return
     }
+    guard beginPresentation?() != false else { didFinish?(); return }
 
     isBindingRobot = true
     let generation = nextGeneration()
     state.phase = .loading
-
     aiRepo.bindUserAIBot(accid: bot.accid, token: bot.token ?? "", qrCode: qrCode) { [weak self] error in
       Task { @MainActor in
+        defer { didFinish?() }
         guard let self, self.requestGeneration == generation else {
           return
         }
         self.isBindingRobot = false
+        guard mayHandleResult?() != false else { return }
 
         if let error {
           self.isSubmittingForm = false
-          self.applyFailure(error, fallbackKey: "ai_robot_bind_failed", fallbackValue: "Bind failed. Please try again.")
+          self.applyRobotFailure(error)
           return
         }
 
@@ -460,8 +475,7 @@ public final class AIRobotRouteViewModel: ObservableObject {
           if let bot {
             self.robotManager.add(bot)
             if let qrCode = self.state.route.autoBindQrCode, !qrCode.isEmpty {
-              self.state = Self.makeState(route: .init(kind: .bind, bot: bot, autoBindQrCode: qrCode, previousBoundAccid: self.state.route.previousBoundAccid, sourceURL: ContactAIRobotBindRouter))
-              self.bindRobot {
+              self.bindRobot(bot: bot) {
                 self.state = Self.makeState(route: .init(kind: .detail, bot: $0, sourceURL: ContactAIRobotDetailRouter))
                 self.isSubmittingForm = false
                 onSaved($0)
@@ -506,7 +520,7 @@ public final class AIRobotRouteViewModel: ObservableObject {
         self.isSubmittingForm = false
 
         if let error {
-          self.applyFailure(error, fallbackKey: "ai_robot_update_failed", fallbackValue: "Update failed. Please try again.")
+          self.applyRobotFailure(error)
           return
         }
 
@@ -574,6 +588,36 @@ public final class AIRobotRouteViewModel: ObservableObject {
       fallbackKey: fallbackKey,
       fallbackValue: fallbackValue
     )
+    state.phase = .failed(message)
+    showToast(message, style: .error)
+  }
+
+  private func applyRobotFailure(_ error: Error) {
+    let key: String?
+    switch (error as NSError).code {
+    case robotFunctionNotEnabled:
+      key = "robot_error_403"
+    case failedOperation:
+      key = "robot_error_414"
+    case inValidTokenCode:
+      key = "robot_error_102302"
+    case userNotExistCode:
+      key = "robot_error_102404"
+    case robotNotAIAccount:
+      key = "robot_error_102308"
+    case robotBindCodeNotExist:
+      key = "robot_error_102309"
+    case robotNotBelongToUser:
+      key = "robot_error_102310"
+    case robotQRCodeAlreadyBound:
+      key = "robot_error_102311"
+    default:
+      key = nil
+    }
+
+    let message = key.map {
+      NEChatUIKitSwiftUIBundle.localized($0, value: (error as NSError).localizedDescription)
+    } ?? (error as NSError).localizedDescription
     state.phase = .failed(message)
     showToast(message, style: .error)
   }

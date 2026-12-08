@@ -5,12 +5,21 @@
 import SwiftUI
 
 public struct AIWordSearchView: View {
+  @Environment(\.aiWordSearchColumnPresentation) private var columnPresentation
   @StateObject private var viewModel: AIWordSearchViewModel
   public var onDismiss: () -> Void
 
   public init(route: AIWordSearchRoute,
               onDismiss: @escaping () -> Void) {
     _viewModel = StateObject(wrappedValue: AIWordSearchViewModel(route: route))
+    self.onDismiss = onDismiss
+  }
+
+  @MainActor
+  init(route: AIWordSearchRoute,
+       viewModelFactory: @escaping @MainActor (AIWordSearchRoute) -> AIWordSearchViewModel,
+       onDismiss: @escaping () -> Void) {
+    _viewModel = StateObject(wrappedValue: viewModelFactory(route))
     self.onDismiss = onDismiss
   }
 
@@ -26,7 +35,7 @@ public struct AIWordSearchView: View {
       resultList
     }
     .frame(maxWidth: .infinity)
-    .frame(height: viewModel.state.isSupplementExpanded ? NEAISearchSwiftUIConstants.expandedPanelHeight : NEAISearchSwiftUIConstants.defaultPanelHeight)
+    .frame(height: panelHeight)
     .background(Color.white)
     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
     .overlay {
@@ -54,6 +63,16 @@ public struct AIWordSearchView: View {
     }
   }
 
+  private var panelHeight: CGFloat {
+    let desired = viewModel.state.isSupplementExpanded
+      ? NEAISearchSwiftUIConstants.expandedPanelHeight
+      : NEAISearchSwiftUIConstants.defaultPanelHeight
+    guard let maximum = columnPresentation.maximumPanelHeight else {
+      return desired
+    }
+    return min(desired, max(0, maximum))
+  }
+
   private var titleBar: some View {
     HStack(spacing: 8) {
       Button {
@@ -66,6 +85,9 @@ public struct AIWordSearchView: View {
       }
       .buttonStyle(.plain)
       .accessibilityIdentifier("id.cancel")
+      .opacity(columnPresentation.showsCancelButton ? 1 : 0)
+      .allowsHitTesting(columnPresentation.showsCancelButton)
+      .accessibilityHidden(!columnPresentation.showsCancelButton)
 
       Spacer(minLength: 8)
 

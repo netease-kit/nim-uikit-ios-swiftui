@@ -2,7 +2,7 @@
 // Use of this source code is governed by a MIT license that can be
 // found in the LICENSE file.
 
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import SwiftUI
 
 public struct ContactHeaderView: View {
@@ -11,6 +11,8 @@ public struct ContactHeaderView: View {
   var token: ContactThemeToken
   var onSearch: () -> Void
   var onAdd: () -> Void
+  /// 折叠屏展开竖屏由侧栏承载头部动作，页内按钮让位，避免落在系统侧边状态区下。
+  var hidesNavigationActions = false
 
   public var body: some View {
     Group {
@@ -34,9 +36,9 @@ public struct ContactHeaderView: View {
 
       Spacer(minLength: 8)
 
-      if config.showSearchEntry {
+      if config.showSearchEntry, !hidesNavigationActions {
         Button(action: onSearch) {
-          Image("nav_search", bundle: NECommonUIKitSwiftUIBundle.bundle)
+          Image("nav_search", bundle: NEBaseUIKitSwiftUIBundle.bundle)
             .renderingMode(.original)
             .resizable()
             .scaledToFit()
@@ -49,9 +51,9 @@ public struct ContactHeaderView: View {
         .accessibilityLabel(NEContactUIKitSwiftUIBundle.localized("search", value: "Search"))
       }
 
-      if config.showAddEntry {
+      if config.showAddEntry, !hidesNavigationActions {
         Button(action: onAdd) {
-          Image("nav_add", bundle: NECommonUIKitSwiftUIBundle.bundle)
+          Image("nav_add", bundle: NEBaseUIKitSwiftUIBundle.bundle)
             .renderingMode(.original)
             .resizable()
             .scaledToFit()
@@ -78,9 +80,9 @@ public struct ContactHeaderView: View {
         .padding(.horizontal, 72)
 
       HStack {
-        if config.showSearchEntry, token.styleMode != .fun {
+        if config.showSearchEntry, token.styleMode != .fun, !hidesNavigationActions {
           Button(action: onSearch) {
-            Image("nav_search", bundle: NECommonUIKitSwiftUIBundle.bundle)
+            Image("nav_search", bundle: NEBaseUIKitSwiftUIBundle.bundle)
               .renderingMode(.original)
               .resizable()
               .scaledToFit()
@@ -95,7 +97,7 @@ public struct ContactHeaderView: View {
 
         Spacer(minLength: 0)
 
-        if config.showAddEntry {
+        if config.showAddEntry, !hidesNavigationActions {
           Button(action: onAdd) {
             ContactImageResource(name: ContactImageResource.addName(style: token.styleMode), size: 25, fallbackSystemImage: "plus")
               .frame(width: 44, height: 44)

@@ -4,15 +4,21 @@
 
 import NEChatKit
 import NEChatUIKitSwiftUI
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import SwiftUI
 
 public struct ContactFindFriendView: View {
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.neCommonLocalBackAction) private var localBackAction
+  @Environment(\.neAdaptiveNavigationContext) private var navigationContext
   @State private var accountId = ""
   @State private var phase: ContactListPhase = .idle
   @State private var foundUser: NEUserWithFriend?
-  @State private var route: ContactRouteRequest?
+  private enum Destination {
+    case profile(ContactRouteRequest)
+    case botSubSessions(ChatSessionContext)
+  }
+  @State private var route: Destination?
   @State private var toast: NECommonToast?
   private let token: ContactThemeToken
   private let onOpenChat: ((String, String) -> Void)?
@@ -28,7 +34,7 @@ public struct ContactFindFriendView: View {
       ContactSubpageHeaderView(
         title: NEContactUIKitSwiftUIBundle.localized("add_friend", value: "Add Contacts"),
         token: token,
-        onBack: { dismiss() }
+        onBack: { if let localBackAction { localBackAction() } else { dismiss() } }
       )
 
       NECommonSearchFieldView(
@@ -55,7 +61,8 @@ public struct ContactFindFriendView: View {
     .navigationBarBackButtonHidden(true)
     .toolbar(.hidden, for: .navigationBar)
     .navigationDestination(isPresented: routeIsPresentedBinding) {
-      if case .userInfo(let accountId, let isCurrentUser) = route?.kind {
+      if case let .profile(request) = route,
+         case let .userInfo(accountId, isCurrentUser) = request.kind {
         if isCurrentUser, let provider = ContactSwiftUIConfigCenter.shared.config.currentUserInfoViewProvider {
           provider(token)
             .navigationTitle("")
@@ -63,14 +70,26 @@ public struct ContactFindFriendView: View {
             .navigationBarBackButtonHidden(true)
             .toolbar(.hidden, for: .navigationBar)
             .toolbar(.hidden, for: .tabBar)
+            .neAdaptiveNavigationPage(childNavigationContext)
+            .environment(\.neCommonLocalBackAction, { route = nil })
         } else {
-          ContactUserInfoView(viewModel: ContactUserInfoViewModel(accountId: accountId, isCurrentUser: isCurrentUser, user: foundUser), token: token, onOpenChat: onOpenChat)
+          ContactUserInfoView(viewModel: ContactUserInfoViewModel(accountId: accountId, isCurrentUser: isCurrentUser, user: foundUser),
+            token: token, clipboardService: NECommonClipboardServiceCenter.shared.current(),
+            onOpenChat: onOpenChat, navigationContext: childNavigationContext,
+            onOpenBotSubSessionList: { route = .botSubSessions($0) })
             .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
             .navigationBarBackButtonHidden(true)
             .toolbar(.hidden, for: .navigationBar)
             .toolbar(.hidden, for: .tabBar)
+            .environment(\.neCommonLocalBackAction, nil)
         }
+      } else if case let .botSubSessions(context) = route {
+        BotSubSessionListView(viewModel: BotSubSessionListViewModel(context: context, config: botChatConfig,
+          networkOperationGuard: { NEContactNetworkGuard.allowsNetworkOperation }),
+          token: botChatConfig.themeToken, navigationContext: childNavigationContext,
+          onRoute: { _ in })
+          .environment(\.neCommonLocalBackAction, { route = nil })
       }
     }
     .neCommonTransientOverlay(toast, placement: .top, topPadding: 52, onDismiss: { value in
@@ -85,6 +104,27 @@ public struct ContactFindFriendView: View {
         .padding(.vertical, 9)
         .background(Color.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
+    .neAdaptiveNavigationPage(activeNavigationContext)
+  }
+
+  private var activeNavigationContext: NEAdaptiveNavigationContext? {
+    var context = navigationContext
+    context?.isPresented = navigationContext?.isPresented == true && route == nil
+    return context
+  }
+
+  private var childNavigationContext: NEAdaptiveNavigationContext? {
+    var context = navigationContext
+    context?.depth += 1
+    // 子页由自己的 mounted 决定可见性；父页被 push 覆盖后 mounted 会变 false。
+    context?.isPresented = true
+    return context
+  }
+
+  private var botChatConfig: ChatSwiftUIConfig {
+    var config = ChatSwiftUIConfigCenter.shared.current()
+    config.styleMode = token.styleMode == .fun ? .fun : .normal
+    return config
   }
 
   private var routeIsPresentedBinding: Binding<Bool> {
@@ -123,7 +163,7 @@ public struct ContactFindFriendView: View {
         )
         .padding(.top, 16)
         .onTapGesture {
-          route = ContactRouteRequest(kind: .userInfo(accountId: account, isCurrentUser: IMKitClient.instance.isMe(account)))
+          route = .profile(ContactRouteRequest(kind: .userInfo(accountId: account, isCurrentUser: IMKitClient.instance.isMe(account))))
         }
       } else {
         NECommonEmptyStateView(state: NECommonEmptyState(titleKey: "contact_user_not_exist", fallbackTitle: NEContactUIKitSwiftUIBundle.localized("user_not_exist", value: "User not found"), imageKind: .user))
@@ -149,7 +189,7 @@ public struct ContactFindFriendView: View {
       return
     }
     if IMKitClient.instance.isMe(text) {
-      route = ContactRouteRequest(kind: .userInfo(accountId: text, isCurrentUser: true))
+      route = .profile(ContactRouteRequest(kind: .userInfo(accountId: text, isCurrentUser: true)))
       return
     }
     phase = .loading
@@ -164,7 +204,7 @@ public struct ContactFindFriendView: View {
              user.user != nil || user.friend != nil {
             foundUser = user
             let account = user.user?.accountId ?? user.friend?.accountId ?? text
-            route = ContactRouteRequest(kind: .userInfo(accountId: account, isCurrentUser: IMKitClient.instance.isMe(account)))
+            route = .profile(ContactRouteRequest(kind: .userInfo(accountId: account, isCurrentUser: IMKitClient.instance.isMe(account))))
             phase = .idle
           } else {
             foundUser = nil

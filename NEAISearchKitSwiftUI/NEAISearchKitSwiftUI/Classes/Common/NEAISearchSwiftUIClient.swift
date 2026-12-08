@@ -11,6 +11,9 @@ public final class NEAISearchSwiftUIClient: NSObject, ObservableObject {
 
   @Published public var activeRoute: AIWordSearchRoute?
   @Published public var toastMessage: String?
+  /// Mounted column presenters. While one is on screen it owns the route, so
+  /// the window-level presenter must not render a second copy.
+  @Published public private(set) var columnHostCount = 0
 
   public let serviceName: String = NEAISearchPlugin
   public let versionName: String = NEAISearchSwiftUIConstants.pluginVersion
@@ -22,6 +25,7 @@ public final class NEAISearchSwiftUIClient: NSObject, ObservableObject {
     super.init()
   }
 
+  /// 初始化 AI 搜索插件；宿主必须调用，内部会完成初始化埋点上报。
   public func setupInit() {
     setupLock.lock()
     let shouldSetup = !didSetup
@@ -35,8 +39,9 @@ public final class NEAISearchSwiftUIClient: NSObject, ObservableObject {
 
     IMKitPluginManager.shared.registerSwiftPlugin(serviceName, self)
     ChatKitClient.shared.buryDataPoints(
-      NEAISearchSwiftUIConstants.telemetryComponentName,
-      language: NEAISearchSwiftUIConstants.telemetryLanguage
+      "AISearchKitSwiftUI",
+      version: ChatKitClient.componentVersion(for: Bundle(for: NEAISearchSwiftUIClient.self),
+                                             fallback: imkitVersion)
     )
   }
 
@@ -64,8 +69,26 @@ public final class NEAISearchSwiftUIClient: NSObject, ObservableObject {
     }
   }
 
+  public func registerColumnHost() {
+    updateOnMain { self.columnHostCount += 1 }
+  }
+
+  public func unregisterColumnHost() {
+    updateOnMain { self.columnHostCount = max(0, self.columnHostCount - 1) }
+  }
+
   public func dismissActiveRoute() {
     updateOnMain {
+      self.activeRoute = nil
+    }
+  }
+
+  /// Closes this presentation only while it is still the current route.
+  public func dismissRoute(ifCurrentID expectedID: String) {
+    updateOnMain {
+      guard self.activeRoute?.id == expectedID else {
+        return
+      }
       self.activeRoute = nil
     }
   }

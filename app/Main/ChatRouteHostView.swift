@@ -4,6 +4,7 @@
 
 import Combine
 import NEChatKit
+import NEBaseUIKitSwiftUI
 import NEChatUIKitSwiftUI
 import NEContactUIKitSwiftUI
 import NETeamUIKitSwiftUI
@@ -41,28 +42,37 @@ struct ExampleCompatibleNavigationDestinationModifier<Item: Hashable, Destinatio
 
     @ViewBuilder
     func body(content: Content) -> some View {
+        #if compiler(>=5.9)
         if #available(iOS 17.0, *) {
             content.navigationDestination(item: $item, destination: destination)
         } else {
-            content.background {
-                NavigationLink(isActive: Binding(
-                    get: { item != nil },
-                    set: { isPresented in
-                        if !isPresented {
-                            item = nil
-                        }
+            legacyContent(content)
+        }
+        #else
+        legacyContent(content)
+        #endif
+    }
+
+    @ViewBuilder
+    private func legacyContent(_ content: Content) -> some View {
+        content.background {
+            NavigationLink(isActive: Binding(
+                get: { item != nil },
+                set: { isPresented in
+                    if !isPresented {
+                        item = nil
                     }
-                )) {
-                    if let item {
-                        destination(item)
-                    } else {
-                        EmptyView()
-                    }
-                } label: {
+                }
+            )) {
+                if let item {
+                    destination(item)
+                } else {
                     EmptyView()
                 }
-                .hidden()
+            } label: {
+                EmptyView()
             }
+            .hidden()
         }
     }
 }
@@ -78,9 +88,11 @@ extension View {
 
 struct ChatRouteHostView<Content: View>: View {
     @EnvironmentObject private var environment: AppEnvironment
+    @Environment(\.neAdaptiveColumnOverlayCenter) private var columnOverlayCenter
     @StateObject private var chatSelectionService = ExampleChatSelectionBoundaryService.shared
     @StateObject private var webRouteCenter = ExampleWebRouteCenter.shared
     @StateObject private var collectionInteractionViewModel = MineCollectionInteractionViewModel(usesForwardSelectionHandler: false)
+    @StateObject private var aiRobotRouteStore = AIRobotRouteStore()
     @State private var hostID = UUID()
     @State private var pushedRoute: PushedRoute?
     @State private var presentedMediaPreview: ChatMediaPreviewState?
@@ -104,27 +116,28 @@ struct ChatRouteHostView<Content: View>: View {
 
     var body: some View {
         routePresentationContent
-            .sheet(isPresented: mentionSelectionRouteIsPresentedBinding) {
+            .modifier(MentionSelectionPresenter(isPresented: mentionSelectionRouteIsPresentedBinding) {
                 selectionDestination
-                    .presentationDetents([.medium])
-                    .presentationDragIndicator(.visible)
-            }
-            .fullScreenCover(isPresented: discussSelectionRouteIsPresentedBinding) {
+            })
+            // 对齐 Swift：讨论组/邀请成员选择页在列内整页呈现，不盖住侧栏。
+            .modifier(AdaptiveFullPagePresenter(isPresented: discussSelectionRouteIsPresentedBinding) {
                 selectionDestination
-            }
-            .fullScreenCover(isPresented: teamInviteSelectionRouteIsPresentedBinding) {
+            })
+            .modifier(AdaptiveFullPagePresenter(isPresented: teamInviteSelectionRouteIsPresentedBinding) {
                 selectionDestination
-            }
-            .sheet(isPresented: forwardSelectionRouteIsPresentedBinding) {
-                selectionDestination
-            }
-            .sheet(item: $collectionInteractionViewModel.forwardSelection) { selection in
-                MineCollectionForwardSelectionView(
-                    token: ChatSwiftUIConfigCenter.shared.current().themeToken,
-                    request: selection.request,
-                    onComplete: collectionInteractionViewModel.completeForwardSelection
-                )
-            }
+            })
+            // 对齐 Swift：转发选择页是整页，不是半屏 sheet（自适应下列内整页覆盖）。
+            .modifier(ForwardSelectionPresenter(
+                isPresented: forwardSelectionRouteIsPresentedBinding,
+                columnOverlayCenter: columnOverlayCenter,
+                page: { selectionDestination }
+            ))
+            // 历史聊天记录的转发与其他页面一致：列内整页覆盖，而不是半屏 sheet。
+            .modifier(CollectionForwardSelectionPresenter(
+                selection: $collectionInteractionViewModel.forwardSelection,
+                token: ChatSwiftUIConfigCenter.shared.current().themeToken,
+                onComplete: collectionInteractionViewModel.completeForwardSelection
+            ))
             .neCommonTransientOverlay(
                 collectionInteractionViewModel.toast,
                 placement: .top,
@@ -169,348 +182,33 @@ struct ChatRouteHostView<Content: View>: View {
 
     @ViewBuilder
     private var routePresentationContent: some View {
-        if #available(iOS 17.0, *) {
-            content
-                .navigationDestination(item: $pushedRoute) { pushedRoute in
-                    destination(for: pushedRoute.route)
-                        .id(pushedRoute.uuid)
-                }
-        } else {
-            content
-                .background {
-                    NavigationLink(isActive: pushedRouteIsPresentedBinding) {
-                        if let pushedRoute {
-                            destination(for: pushedRoute.route)
-                                .id(pushedRoute.uuid)
-                        }
-                    } label: {
-                        EmptyView()
-                    }
-                    .hidden()
-                }
+        content.exampleCompatibleNavigationDestination(item: $pushedRoute) { pushedRoute in
+            destination(for: pushedRoute.route)
+                .id(pushedRoute.uuid)
         }
     }
 
     @ViewBuilder
     private func destination(for route: NEChatSwiftUIRoute) -> some View {
-        let config = ChatSwiftUIConfigCenter.shared.current()
-        let token = config.themeToken
-        Group {
-            switch route {
-                case let .p2pChat(context):
-                    ChatView(
-                        viewModel: ChatSessionViewModel(
-                            context: context,
-                            config: config
-                        ),
-                        browserDestination: demoBrowserDestination,
-                        onReplaceChatRoute: { route in
-                            openChatRoute(route)
-                        }
-                    )
-                    .id(chatViewIdentity(for: context))
-                    .toolbar(.hidden, for: .tabBar)
-                case let .teamChat(context):
-                    ChatView(
-                        viewModel: ChatSessionViewModel(
-                            context: context,
-                            config: config
-                        ),
-                        browserDestination: demoBrowserDestination,
-                        onReplaceChatRoute: { route in
-                            openChatRoute(route)
-                        },
-                        onTeamLifecycleExit: { teamId in
-                            requestTeamChatRouteClosure(teamId: teamId)
-                        }
-                    )
-                    .id(chatViewIdentity(for: context))
-                    .toolbar(.hidden, for: .tabBar)
-                case let .botSubSessionList(context):
-                    BotSubSessionListView(
-                        viewModel: BotSubSessionListViewModel(context: context, config: config),
-                        token: token,
-                        onRoute: openNestedRoute
-                    )
-                    .toolbar(.hidden, for: .tabBar)
-                case let .botSubSessionChat(context):
-                    ChatView(
-                        viewModel: ChatSessionViewModel(context: context, config: config),
-                        token: token,
-                        browserDestination: demoBrowserDestination,
-                        onReplaceChatRoute: { route in
-                            openChatRoute(route)
-                        }
-                    )
-                    .id(chatViewIdentity(for: context))
-                    .toolbar(.hidden, for: .tabBar)
-                case let .pinMessages(conversationId):
-                    PinMessagesView(
-                        viewModel: PinMessagesViewModel(conversationId: conversationId),
-                        token: token,
-                        onContentSelect: { row in
-                            collectionInteractionViewModel.open(row)
-                        },
-                        onSelectMessage: { selection in
-                            openPinnedMessage(selection, fallbackConversationId: conversationId)
-                        },
-                        onCopy: { row in
-                            collectionInteractionViewModel.copy(row)
-                        },
-                        onForward: { row in
-                            collectionInteractionViewModel.forward(row)
-                        },
-                        onForwardMessage: { row, sourceMessage in
-                            collectionInteractionViewModel.forward(row, sourceMessage: sourceMessage)
-                        },
-                        onOpenURL: { url, displayText, source, row in
-                            collectionInteractionViewModel.openURL(
-                                url,
-                                displayText: displayText,
-                                source: source,
-                                message: row
-                            )
-                        },
-                        onBack: closePushedRoute,
-                        canCopy: { row in
-                            MineCollectionInteractionViewModel.canCopy(row)
-                        },
-                        canForward: { row in
-                            MineCollectionInteractionViewModel.canForward(row)
-                        },
-                        playingAudioMessageId: collectionInteractionViewModel.playingAudioMessageId,
-                        onStopAudioPlayback: collectionInteractionViewModel.stopAudioPlayback
-                    )
-                    .toolbar(.hidden, for: .tabBar)
-                case let .historySearch(conversationId):
-                    HistorySearchView(
-                        viewModel: HistorySearchViewModel(
-                            conversationId: conversationId,
-                            fileInteractionHandler: config.fileInteractionHandler,
-                            mediaPreviewHandler: config.mediaPreviewHandler
-                        ),
-                        token: token,
-                        onSelectMessage: { selection in
-                            openPinnedMessage(selection, fallbackConversationId: conversationId)
-                        },
-                        onForward: { row in
-                            collectionInteractionViewModel.forward(row)
-                        },
-                        onForwardMessage: { row, sourceMessage in
-                            collectionInteractionViewModel.forward(row, sourceMessage: sourceMessage)
-                        },
-                        onForwardMessageWithToast: { row, sourceMessage, presentToast in
-                            collectionInteractionViewModel.forward(
-                                row,
-                                sourceMessage: sourceMessage,
-                                resultToastHandler: presentToast
-                            )
-                        },
-                        onOpenURL: { url, displayText, source, row in
-                            collectionInteractionViewModel.openURL(url, displayText: displayText, source: source, message: row)
-                        },
-                        onSaveMedia: config.mediaImageSaveHandler,
-                        onBack: closePushedRoute,
-                        canForward: { row in
-                            MineCollectionInteractionViewModel.canForward(row)
-                        }
-                    )
-                    .toolbar(.hidden, for: .tabBar)
-                case .collectionMessages:
-                    CollectionMessagesView(
-                        viewModel: CollectionMessagesViewModel(
-                            networkOperationGuard: { DemoNetworkPresentation.allowsNetworkOperation }
-                        ),
-                        token: token,
-                        onSelect: { _ in
-                        },
-                        onContentSelect: { row in
-                            collectionInteractionViewModel.open(row)
-                        },
-                        onSelectMessage: { selection in
-                            openPinnedMessage(selection, fallbackConversationId: selection.row.conversationId ?? "")
-                        },
-                        onCopy: { row in
-                            collectionInteractionViewModel.copy(row)
-                        },
-                        onForward: { row in
-                            collectionInteractionViewModel.forward(row, showsSuccessToast: false)
-                        },
-                        onForwardMessage: { row, sourceMessage in
-                            collectionInteractionViewModel.forward(row, sourceMessage: sourceMessage, showsSuccessToast: false)
-                        },
-                        onOpenURL: { url, displayText, source, row in
-                            collectionInteractionViewModel.openURL(url, displayText: displayText, source: source, row: row)
-                        },
-                        onBack: closePushedRoute,
-                        canCopy: { row in
-                            MineCollectionInteractionViewModel.canCopy(row)
-                        },
-                        canForward: { row in
-                            MineCollectionInteractionViewModel.canForward(row)
-                        },
-                        playingAudioMessageId: collectionInteractionViewModel.playingAudioMessageId,
-                        onStopAudioPlayback: collectionInteractionViewModel.stopAudioPlayback
-                    )
-                    .toolbar(.hidden, for: .tabBar)
-                case let .readReceipt(messageId, _):
-                    ReadReceiptView(
-                        viewModel: ReadReceiptViewModel(messageId: messageId),
-                        token: token
-                    )
-                    .toolbar(.hidden, for: .tabBar)
-                case let .aiRobot(state):
-                    switch state.kind {
-                    case .list:
-                        AIRobotEntryView(token: token, onRoute: openNestedRoute)
-                            .toolbar(.hidden, for: .tabBar)
-                    default:
-                        AIRobotRouteView(
-                            state: state,
-                            token: token,
-                            avatarSelectionHandler: config.avatarSelectionHandler,
-                            configClipboardHandler: config.aiRobotConfigClipboardHandler,
-                            onRoute: openNestedRoute,
-                            onDismiss: closePushedRoute
-                        )
-                        .toolbar(.hidden, for: .tabBar)
-                    }
-                case let .mediaPreview(preview):
-                    if preview.kind == .image {
-                        EmptyView()
-                            .onAppear {
-                                presentedMediaPreview = preview
-                                closePushedRoute()
-                            }
-                    } else {
-                        ChatMediaPreviewView(
-                            preview: preview,
-                            token: token,
-                            onSaveImage: config.mediaImageSaveHandler
-                        )
-                        .toolbar(.hidden, for: .tabBar)
-                    }
-                case let .filePreview(preview):
-                    ChatFilePreviewView(
-                        preview: preview,
-                        token: token
-                    )
-                    .toolbar(.hidden, for: .tabBar)
-                case let .textPreview(preview):
-                    ChatTextPreviewView(
-                        preview: preview,
-                        token: token,
-                        browserDestination: demoBrowserDestination
-                    ) { url, displayText, textPreview in
-                        collectionInteractionViewModel.openURL(
-                            url,
-                            displayText: displayText,
-                            source: .textPreview,
-                            preview: textPreview
-                        )
-                    }
-                        .toolbar(.hidden, for: .tabBar)
-                case let .multiForwardPreview(preview):
-                    MultiForwardMessagesView(
-                        viewModel: MultiForwardMessagesViewModel(preview: preview),
-                        token: token,
-                        onSelect: { row in
-                            collectionInteractionViewModel.open(row)
-                        },
-                        onOpenURL: { url, displayText, source, row in
-                            collectionInteractionViewModel.openURL(url, displayText: displayText, source: source, message: row)
-                        },
-                        browserDestination: demoBrowserDestination,
-                        onSaveMedia: ChatSwiftUIConfigCenter.shared.current().mediaImageSaveHandler
-                    )
-                    .toolbar(.hidden, for: .tabBar)
-                case let .locationDetail(location):
-                    LocationDetailView(location: location, token: token)
-                        .toolbar(.hidden, for: .tabBar)
-                case let .forwardMessages(_, messageIds, merged):
-                    ChatRouteUnsupportedView(
-                        title: merged
-                            ? NEChatUIKitSwiftUIBundle.localized("chat_forward_merged", value: "Merged Forward")
-                            : NEChatUIKitSwiftUIBundle.localized("chat_forward_one_by_one", value: "Forward One by One"),
-                        reason: String(format: NEChatUIKitSwiftUIBundle.localized("chat_forward_missing_state_format", value: "Forward state is missing for %d messages."), messageIds.count),
-                        token: token
-                    )
-                    .toolbar(.hidden, for: .tabBar)
-                case let .userSetting(context):
-                    P2PSettingView(
-                        context: context,
-                        config: config,
-                        token: token,
-                        onPinMessageSelect: { selection in
-                            openPinnedMessage(selection, fallbackConversationId: context.conversationId)
-                        },
-                        onOpenUtilityMessageContent: { row in
-                            collectionInteractionViewModel.open(row)
-                        },
-                        onCopy: { row in
-                            collectionInteractionViewModel.copy(row)
-                        },
-                        onForward: { row in
-                            collectionInteractionViewModel.forward(row)
-                        },
-                        onForwardMessage: { row, sourceMessage in
-                            collectionInteractionViewModel.forward(row, sourceMessage: sourceMessage)
-                        },
-                        canCopy: { row in
-                            MineCollectionInteractionViewModel.canCopy(row)
-                        },
-                        canForward: { row in
-                            MineCollectionInteractionViewModel.canForward(row)
-                        },
-                        onOpenTeamChat: { context in
-                            openCreatedTeamChat(context)
-                        }
-                    )
-                        .toolbar(.hidden, for: .tabBar)
-                case let .userProfile(request):
-                    if request.source == .selfAvatar {
-                        MineView()
-                            .toolbar(.hidden, for: .tabBar)
-                    } else {
-                        ContactUserInfoView(
-                            viewModel: ContactUserInfoViewModel(
-                                accountId: request.accountId,
-                                isCurrentUser: request.accountId == IMKitClient.instance.account(),
-                                isRobot: request.isRobot
-                            ),
-                            token: contactToken(for: token),
-                            onOpenChat: { accountId, title in
-                                openP2PChat(accountId: accountId, title: title)
-                            }
-                        )
-                        .toolbar(.hidden, for: .tabBar)
-                    }
-                case let .teamSetting(teamId, context):
-                    if let provider = config.teamSettingViewProvider,
-                       let teamSettingView = provider(teamId, context)
-                    {
-                        teamSettingView
-                            .toolbar(.hidden, for: .tabBar)
-                    } else {
-                        ChatRouteUnsupportedView(
-                            title: NEChatUIKitSwiftUIBundle.localized("chat_setting", value: "Chat Setting"),
-                            reason: String(format: NEChatUIKitSwiftUIBundle.localized("chat_team_setting_requires_team_host_format", value: "Team setting for %@ should be handled by the Team SwiftUI module or the SwiftUI app route host."), teamId),
-                            token: token
-                        )
-                        .toolbar(.hidden, for: .tabBar)
-                    }
-                case let .unsupported(url, reason):
-                    ChatRouteUnsupportedView(title: url, reason: reason, token: token)
-                        .toolbar(.hidden, for: .tabBar)
-                default:
-                    ChatRouteUnsupportedView(
-                        title: route.id,
-                        reason: NEChatUIKitSwiftUIBundle.localized("operation_unavailable", value: "Operation unavailable"),
-                        token: token
-                    )
-                    .toolbar(.hidden, for: .tabBar)
-                }
-            }
+        DemoChatDestinationFactory(
+            dependencies: DemoChatFactoryDependencies(
+                collection: collectionInteractionViewModel, aiRoutes: { aiRobotRouteStore }
+            ),
+            actions: DemoChatDestinationActions(
+                openRoute: openNestedRoute, replaceChat: openChatRoute,
+                openCreatedTeam: openCreatedTeamChat,
+                selectMessage: { selection, fallback in
+                    openPinnedMessage(selection, fallbackConversationId: fallback)
+                },
+                openP2P: { accountId, title in openP2PChat(accountId: accountId, title: title) },
+                close: closePushedRoute,
+                presentMedia: { presentedMediaPreview = $0 },
+                teamLifecycleExit: { requestTeamChatRouteClosure(teamId: $0) },
+                browser: demoBrowserDestination
+            ),
+            chatIdentity: chatViewIdentity
+        )
+        .make(route)
             .navigationDestination(isPresented: nestedWebRouteIsPresentedBinding) {
                 webDestination
             }
@@ -957,8 +655,218 @@ struct ChatRouteHostView<Content: View>: View {
         .joined(separator: ":")
     }
 
-    private func contactToken(for token: ChatThemeToken) -> ContactThemeToken {
-        token.styleMode == .fun ? .fun : .normal
+}
+
+@MainActor
+struct AIRobotOwnedNavigation {
+    let isCurrent: () -> Bool
+}
+
+@MainActor
+final class AIRobotRouteStore: ObservableObject {
+    struct Page: Identifiable {
+        let id: UUID
+        let state: AIRobotRouteState
+    }
+
+    @Published private(set) var pages: [Page]
+    var stack: [AIRobotRouteState] { pages.map(\.state) }
+    var path: [UUID] { Array(pages.dropFirst().map(\.id)) }
+
+    init(initialState: AIRobotRouteState = .init(kind: .list, sourceURL: ContactAIRobotListRouter)) {
+        pages = [.init(id: UUID(), state: initialState)]
+    }
+
+    func reset(to state: AIRobotRouteState) {
+        pages = [.init(id: UUID(), state: state)]
+    }
+
+    func append(_ state: AIRobotRouteState) {
+        pages.append(.init(id: UUID(), state: state))
+    }
+
+    func pop() {
+        guard pages.count > 1 else { return }
+        pages.removeLast()
+    }
+
+    @discardableResult
+    func pop(to proposed: [UUID], expected: [UUID]) -> Bool {
+        guard path == expected, proposed.count <= expected.count,
+              Array(expected.prefix(proposed.count)) == proposed else { return false }
+        pages.removeLast(expected.count - proposed.count)
+        return true
+    }
+
+    func myRobotsAdmission() -> DemoMyRobotsRouteAdmission? {
+        guard pages.count == 2, let root = pages.first, let detail = pages.last,
+              root.state.kind == .list, root.state.sourceURL == ContactAIRobotListRouter,
+              detail.state.kind == .detail, detail.state.sourceURL == ContactAIRobotDetailRouter else { return nil }
+        return .init(rootID: root.id, detailID: detail.id, botAccountID: detail.state.bot?.accid ?? "")
+    }
+
+    @discardableResult
+    func removeAdmittedDetail(_ admission: DemoMyRobotsRouteAdmission) -> Bool {
+        guard pages.count == 2, pages.first?.id == admission.rootID,
+              pages.last?.id == admission.detailID,
+              pages.last?.state.bot?.accid == admission.botAccountID else { return false }
+        pages.removeLast()
+        return true
+    }
+}
+
+/// The exact owned MyRobots subtree keeps its native root. Other callers retain
+/// the original branch renderer and local route semantics.
+@MainActor
+struct AIRobotRouteContainerView: View {
+    @Environment(\.neAdaptiveNavigationContext) private var navigationContext
+    @Environment(\.neCommonLocalBackAction) private var localBackAction
+    @Environment(\.neChatOwnedPresentationActions) private var ownedActions
+    @ObservedObject private var routeStore: AIRobotRouteStore
+    private let initialState: AIRobotRouteState
+    private let token: ChatThemeToken
+    private let avatarSelectionHandler: ChatAvatarSelectionHandling?
+    private let configClipboardHandler: AIRobotConfigClipboardHandling?
+    private let onRoute: (NEChatSwiftUIRoute) -> Void
+    private let onExit: () -> Void
+    private let ownedNavigation: AIRobotOwnedNavigation?
+
+    init(initialState: AIRobotRouteState,
+         routeStore: AIRobotRouteStore,
+         token: ChatThemeToken,
+         avatarSelectionHandler: ChatAvatarSelectionHandling?,
+         configClipboardHandler: AIRobotConfigClipboardHandling?,
+         onRoute: @escaping (NEChatSwiftUIRoute) -> Void,
+         onExit: @escaping () -> Void,
+         ownedNavigation: AIRobotOwnedNavigation? = nil) {
+        self.initialState = initialState
+        self.routeStore = routeStore
+        self.token = token
+        self.avatarSelectionHandler = avatarSelectionHandler
+        self.configClipboardHandler = configClipboardHandler
+        self.onRoute = onRoute
+        self.onExit = onExit
+        self.ownedNavigation = ownedNavigation
+    }
+
+    var body: some View {
+        Group {
+            if ownedNavigation != nil {
+                nativeContent
+            } else {
+                legacyContent
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .toolbar(.hidden, for: .tabBar)
+        .navigationBarBackButtonHidden(true)
+        .onAppear {
+            if routeStore.stack.isEmpty || routeStore.stack[0].id != initialState.id {
+                routeStore.reset(to: initialState)
+            }
+        }
+    }
+
+    private var legacyContent: some View {
+        ZStack {
+            let state = routeStore.stack.last ?? initialState
+            if state.kind == .list {
+                AIRobotEntryView(token: token, onRoute: openRoute)
+                    .environment(\.neCommonLocalBackAction, ownedActions == nil ? localBackAction : popRoute)
+            } else {
+                AIRobotRouteView(
+                    state: state,
+                    token: token,
+                    avatarSelectionHandler: avatarSelectionHandler,
+                    configClipboardHandler: configClipboardHandler,
+                    onRoute: openRoute,
+                    onDismiss: popRoute
+                )
+                .id(state.id)
+            }
+        }
+        .neAdaptiveNavigationPage(currentNavigationContext)
+    }
+
+    private var nativeContent: some View {
+        NavigationStack(path: nativePath) {
+            if let root = routeStore.pages.first {
+                AIRobotEntryView(token: token, onRoute: { openOwnedRoute($0, pageID: root.id) })
+                    .id(root.id)
+                    .environment(\.neCommonLocalBackAction, { popOwnedRoute(pageID: root.id) })
+                    .neAdaptiveNavigationPage(pageContext(index: 0, pageID: root.id))
+                    .neAdaptivePageLifecycleScope(.init(occurrenceID: root.id,
+                        isPresented: pageContext(index: 0, pageID: root.id)?.isPresented == true))
+                    .navigationDestination(for: UUID.self) { pageID in
+                        if let index = routeStore.pages.firstIndex(where: { $0.id == pageID }), index > 0 {
+                            let page = routeStore.pages[index]
+                            AIRobotRouteView(state: page.state, token: token,
+                                avatarSelectionHandler: avatarSelectionHandler,
+                                configClipboardHandler: configClipboardHandler,
+                                onRoute: { openOwnedRoute($0, pageID: pageID) },
+                                onDismiss: { popOwnedRoute(pageID: pageID) })
+                                .id(pageID)
+                                .neAdaptiveNavigationPage(pageContext(index: index, pageID: pageID))
+                        } else {
+                            EmptyView().allowsHitTesting(false).accessibilityHidden(true)
+                        }
+                    }
+            }
+        }
+    }
+
+    private var nativePath: Binding<[UUID]> {
+        let expected = routeStore.path
+        return .init(get: { routeStore.path }, set: { proposed in
+            guard ownedNavigation?.isCurrent() == true else { return }
+            _ = routeStore.pop(to: proposed, expected: expected)
+        })
+    }
+
+    private func pageContext(index: Int, pageID: UUID) -> NEAdaptiveNavigationContext? {
+        var context = navigationContext
+        context?.depth += index
+        context?.isPresented = navigationContext?.isPresented == true &&
+            ownedNavigation?.isCurrent() == true && routeStore.pages.last?.id == pageID
+        return context
+    }
+
+    private func openOwnedRoute(_ route: NEChatSwiftUIRoute, pageID: UUID) {
+        guard ownedNavigation?.isCurrent() == true, routeStore.pages.last?.id == pageID else { return }
+        if case .aiRobot = route {
+            // The Swift adaptive navigation disables only pushes, not Back.
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { openRoute(route) }
+        } else { openRoute(route) }
+    }
+
+    private func popOwnedRoute(pageID: UUID) {
+        guard ownedNavigation?.isCurrent() == true, routeStore.pages.last?.id == pageID else { return }
+        popRoute()
+    }
+
+    private var currentNavigationContext: NEAdaptiveNavigationContext? {
+        var context = navigationContext
+        context?.depth += max(0, routeStore.stack.count - 1)
+        return context
+    }
+
+    private func openRoute(_ route: NEChatSwiftUIRoute) {
+        if case let .aiRobot(state) = route {
+            routeStore.append(state)
+        } else {
+            onExit()
+            onRoute(route)
+        }
+    }
+
+    private func popRoute() {
+        guard routeStore.stack.count > 1 else {
+            onExit()
+            return
+        }
+        routeStore.pop()
     }
 }
 
@@ -1056,46 +964,15 @@ enum ExampleChatRouteHostActivation {
     }
 
     private static func consumeLatestPendingRequestIfPossible() {
-        let router = NEChatUIKitSwiftUIClient.shared.router
         guard let host = activeHost,
-              let request = router.pendingRequests.last else {
+              let request = NEChatUIKitSwiftUIClient.shared.router.pendingRequests.last else {
             return
         }
-
-        router.pendingRequests
-            .dropLast()
-            .map(\.id)
-            .forEach(router.cancel)
         host.openRoute(request.route)
-        router.complete(request.id)
+        NEChatUIKitSwiftUIClient.shared.router.complete(request.id)
     }
 }
 
-private struct ChatRouteUnsupportedView: View {
-    var title: String
-    var reason: String
-    var token: ChatThemeToken
-
-    var body: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "exclamationmark.circle")
-                .font(.system(size: 30))
-                .foregroundColor(token.warningColor)
-                .accessibilityLabel(title)
-            Text(title)
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundColor(token.incomingTextColor)
-                .multilineTextAlignment(.center)
-            Text(reason)
-                .font(.system(size: 14))
-                .foregroundColor(token.secondaryTextColor)
-                .multilineTextAlignment(.center)
-        }
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(token.pageBackground.ignoresSafeArea())
-    }
-}
 
 private extension NEChatSwiftUIRoute {
     func matchesTeamChat(teamId: String) -> Bool {
@@ -1142,5 +1019,126 @@ private struct PushedRoute: Hashable {
 
     func hash(into hasher: inout Hasher) {
         hasher.combine(uuid)
+    }
+}
+
+
+struct CollectionForwardSelectionPresenter: ViewModifier {
+    @Binding var selection: MineCollectionForwardSelectionState?
+    let token: ChatThemeToken
+    let onComplete: (ChatForwardSelectionResult?) -> Void
+    @Environment(\.neAdaptiveColumnOverlayCenter) private var columnOverlayCenter
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if columnOverlayCenter != nil {
+            content.neAdaptiveColumnOverlay(
+                isPresented: Binding(
+                    get: { selection != nil },
+                    set: { if !$0 { selection = nil } }
+                ),
+                detent: .fill,
+                dimOpacity: 0,
+                dismissOnDimTap: false
+            ) {
+                if let selection {
+                    MineCollectionForwardSelectionView(
+                        token: token,
+                        request: selection.request,
+                        onComplete: onComplete
+                    )
+                }
+            }
+        } else {
+            content.fullScreenCover(item: $selection) { selection in
+                MineCollectionForwardSelectionView(
+                    token: token,
+                    request: selection.request,
+                    onComplete: onComplete
+                )
+            }
+        }
+    }
+}
+
+
+private struct ForwardSelectionPresenter<Page: View>: ViewModifier {
+    @Binding var isPresented: Bool
+    let columnOverlayCenter: NEAdaptiveColumnOverlayCenter?
+    @ViewBuilder var page: () -> Page
+    @Environment(\.neAdaptiveViewport) private var viewport
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if columnOverlayCenter != nil {
+            content.neAdaptiveColumnOverlay(
+                isPresented: $isPresented,
+                detent: .fill,
+                dimOpacity: 0,
+                dismissOnDimTap: false
+            ) {
+                page().neAdaptiveNavigationPage(nil)
+            }
+        } else {
+            // 与 Swift 一致：转发选择是整页，任何情况下都不退回半屏 sheet。
+            content.fullScreenCover(isPresented: $isPresented) {
+                page().neAdaptiveNavigationPage(nil)
+            }
+        }
+    }
+}
+
+
+/// @ 成员选择：折叠屏列内用底部列覆盖呈现（与 Swift 的列内面板一致），非自适应仍用半屏 sheet。
+struct MentionSelectionPresenter<Page: View>: ViewModifier {
+    @Binding var isPresented: Bool
+    @ViewBuilder var page: () -> Page
+    @Environment(\.neAdaptiveColumnOverlayCenter) private var columnOverlayCenter
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if columnOverlayCenter != nil {
+            content.neAdaptiveColumnOverlay(
+                isPresented: $isPresented,
+                detent: .bottom(maxHeight: 460),
+                dimOpacity: 0.25,
+                dismissOnDimTap: true
+            ) {
+                page()
+            }
+        } else {
+            content.sheet(isPresented: $isPresented) {
+                page()
+                    .presentationDetents([.medium])
+                    .presentationDragIndicator(.visible)
+            }
+        }
+    }
+}
+
+
+/// 整页选择类页面：折叠屏列内整页覆盖（保留侧栏），无列容器时才全屏。
+struct AdaptiveFullPagePresenter<Page: View>: ViewModifier {
+    @Binding var isPresented: Bool
+    @ViewBuilder var page: () -> Page
+    @Environment(\.neAdaptiveColumnOverlayCenter) private var columnOverlayCenter
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if columnOverlayCenter != nil {
+            content.neAdaptiveColumnOverlay(
+                isPresented: $isPresented,
+                detent: .fill,
+                dimOpacity: 0,
+                dismissOnDimTap: false
+            ) {
+                // 覆盖页不是导航页：清掉继承的上下文，页内保留自己的返回/确定。
+                page().neAdaptiveNavigationPage(nil)
+            }
+        } else {
+            content.fullScreenCover(isPresented: $isPresented) {
+                page().neAdaptiveNavigationPage(nil)
+            }
+        }
     }
 }

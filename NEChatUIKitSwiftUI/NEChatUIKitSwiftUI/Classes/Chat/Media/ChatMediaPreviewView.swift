@@ -4,7 +4,7 @@
 
 import AVKit
 import Combine
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import SwiftUI
 
 public struct ChatMediaPreviewView: View {
@@ -26,7 +26,7 @@ public struct ChatMediaPreviewView: View {
     self.onSaveImage = onSaveImage
     self.onClose = onClose
     let items = Self.mediaItems(for: preview)
-    _currentIndex = State(initialValue: items.firstIndex(where: { $0.id == preview.id }) ?? 0)
+    _currentIndex = State(initialValue: items.firstIndex(where: { $0.uiID == preview.uiID }) ?? 0)
   }
 
   private var items: [ChatMediaItem] {
@@ -34,10 +34,11 @@ public struct ChatMediaPreviewView: View {
   }
 
   private static func mediaItems(for preview: ChatMediaPreviewState) -> [ChatMediaItem] {
-    let fallbackItem = ChatMediaItem(id: preview.id,
+    var fallbackItem = ChatMediaItem(id: preview.id,
                                      media: preview.media,
                                      kind: preview.kind,
                                      title: preview.title)
+    fallbackItem.presentationIdentity = preview.presentationIdentity
     // UIKit opens videos in a standalone player. Only image previews page
     // through same-kind media.
     guard preview.kind == .image else {
@@ -47,7 +48,7 @@ public struct ChatMediaPreviewView: View {
       return [fallbackItem]
     }
     let sameKindItems = preview.mediaItems.filter { $0.kind == preview.kind }
-    guard !sameKindItems.contains(where: { $0.id == preview.id }) else {
+    guard !sameKindItems.contains(where: { $0.uiID == preview.uiID }) else {
       return sameKindItems
     }
     if preview.media.displayURL != nil {
@@ -61,7 +62,7 @@ public struct ChatMediaPreviewView: View {
       Color.black.ignoresSafeArea()
 
       TabView(selection: $currentIndex) {
-        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+        ForEach(Array(items.enumerated()), id: \.element.uiID) { index, item in
           mediaPage(for: item)
             .tag(index)
         }
@@ -207,7 +208,7 @@ public struct ChatMediaPreviewView: View {
   private func unavailableImage(message: String) -> some View {
     VStack(spacing: 12) {
       Image(NEChatCommonPresentation.mediaPlaceholderImageName(token: token),
-            bundle: NECommonUIKitSwiftUIBundle.bundle)
+            bundle: NEBaseUIKitSwiftUIBundle.bundle)
         .renderingMode(.original)
         .resizable()
         .scaledToFit()

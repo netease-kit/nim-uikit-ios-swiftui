@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 import SwiftUI
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 
 public struct ChatSecurityWarningBannerView: View {
   public var message: String

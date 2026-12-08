@@ -53,3 +53,7 @@
 // error toast
 "leave_team"="Leave group chat";
 "leave_team_desc"="You have been removed from the group chat or the group chat has been dissolved.";
+
+"failed_operation"="Operation failed";
+"confirm"="OK";
+"remove"="Remove";

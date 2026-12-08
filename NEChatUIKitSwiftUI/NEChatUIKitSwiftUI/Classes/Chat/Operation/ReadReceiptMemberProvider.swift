@@ -139,24 +139,13 @@ private final class NEChatKitReadReceiptMemberLoader {
   private static func memberState(accountId: String,
                                   teamMember: V2NIMTeamMember?,
                                   user: NEUserWithFriend?) -> ReadReceiptMemberState {
-    let displayName = [
-      teamMember?.teamNick,
-      user?.showName(),
-      accountId,
-    ].compactMap { value -> String? in
-      guard let value, !value.isEmpty else {
-        return nil
-      }
-      return value
-    }.first ?? accountId
-
-    let subtitle = displayName == accountId ? nil : accountId
+    let displayName = user?.showName() ?? accountId
     let avatarURL = ChatAvatarURLResolver.url(from: user?.user?.avatar)
     return ReadReceiptMemberState(
       accountId: accountId,
       displayName: displayName,
       avatarName: user?.showName(false),
-      subtitle: subtitle,
+      subtitle: nil,
       avatarURL: avatarURL
     )
   }

@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 import NEChatKit
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import SwiftUI
 
 public struct TeamMemberListView: View {
@@ -11,6 +11,11 @@ public struct TeamMemberListView: View {
   @StateObject private var viewModel: TeamMemberListViewModel
   @State private var pushedRoute: NETeamSwiftUIRoute?
   @State private var pushedMemberProfile: TeamMemberProfileRequest?
+  @State private var topVisibleMemberID: String?
+  @State private var memberOrderSnapshot = [String]()
+  @State private var searchStartVisibleMemberID: String?
+  @State private var appliedSearchKeyword = ""
+  @State private var isApplyingSearchChange = false
   private let token: NETeamThemeToken
   private let scope: NETeamSwiftUIMemberListScope
   private let style: NETeamSwiftUIStyleMode
@@ -59,10 +64,10 @@ public struct TeamMemberListView: View {
       viewModel.refreshIfNeeded()
     }
     .navigationDestination(isPresented: pushedRouteIsPresentedBinding) {
-      pushedRouteDestination
+      pushedRouteDestination.neAdaptiveChildNavigationPage()
     }
     .navigationDestination(isPresented: pushedMemberProfileIsPresentedBinding) {
-      pushedMemberProfileDestination
+      pushedMemberProfileDestination.neAdaptiveChildNavigationPage()
     }
     .onChange(of: viewModel.state.route?.id) { _ in
       syncRoutePresentation()
@@ -112,43 +117,159 @@ public struct TeamMemberListView: View {
 
   private func loadedContent(members: [NETeamSwiftUIMemberState]) -> some View {
     VStack(spacing: 10) {
-      searchField
-
-      if scope == .managers {
-        ZStack(alignment: .top) {
-          memberList(members: members)
-          if members.isEmpty {
-            emptyView
-              .padding(.top, 80)
-              .allowsHitTesting(false)
-          }
-        }
-      } else if members.isEmpty {
-        emptyView
-      } else {
+      // Swift 的管理员列表（NEBaseTeamManagerListController）只有添加行 + 管理员行，
+      // 没有搜索框；成员列表才带搜索。
+      if scope != .managers {
+        searchField
+      }
+      ZStack(alignment: .top) {
         memberList(members: members)
+        if members.isEmpty,
+           !viewModel.state.isLoadingMembers,
+           viewModel.state.memberLoadErrorMessage == nil {
+          emptyView
+            .padding(.top, scope == .managers ? 80 : 0)
+            .allowsHitTesting(false)
+        }
       }
     }
-    .padding(.top, 8)
+    .padding(.top, scope == .managers ? 0 : 8)
   }
 
   private func memberList(members: [NETeamSwiftUIMemberState]) -> some View {
     let lastMemberID = members.last?.id
-    return List {
-      if showsManagerAddRow {
-        managerAddListRow
+    return ScrollViewReader { proxy in
+      List {
+        if showsManagerAddRow {
+          managerAddListRow
+        }
+        ForEach(members) { member in
+          memberListRow(member, isLast: member.id == lastMemberID)
+            .neTeamVisibleMemberFrame(
+              accountId: member.accountId,
+              coordinateSpace: Self.memberScrollSpace
+            )
+        }
+        memberLoadStatusRow
       }
-      ForEach(members) { member in
-        memberListRow(member, isLast: member.id == lastMemberID)
+      .listStyle(.plain)
+      .environment(\.defaultMinListRowHeight, 0)
+      .scrollDismissesKeyboard(.immediately)
+      .scrollContentBackground(.hidden)
+      .background(memberListToken.pageBackground)
+      .coordinateSpace(name: Self.memberScrollSpace)
+      .onPreferenceChange(NETeamVisibleMemberFramePreferenceKey.self) { frames in
+        updateTopVisibleMember(with: frames)
+      }
+      .onChange(of: members.map(\.accountId)) { accountIds in
+        if !isApplyingSearchChange {
+          restoreMemberAnchorIfNeeded(
+            previousAccountIds: memberOrderSnapshot,
+            currentAccountIds: accountIds,
+            visibleAccountIds: Set(members.map(\.accountId)),
+            proxy: proxy
+          )
+        }
+        memberOrderSnapshot = accountIds
+      }
+      .onChange(of: viewModel.state.searchText) { searchText in
+        let normalizedKeyword = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard normalizedKeyword != appliedSearchKeyword else { return }
+        let wasSearching = !appliedSearchKeyword.isEmpty
+        let isSearching = !normalizedKeyword.isEmpty
+        isApplyingSearchChange = true
+        if !wasSearching, isSearching {
+          searchStartVisibleMemberID = topVisibleMemberID ?? viewModel.state.members.first?.accountId
+        }
+        let targetID: String?
+        if wasSearching, !isSearching {
+          targetID = searchStartVisibleMemberID
+          searchStartVisibleMemberID = nil
+        } else {
+          targetID = members.first?.accountId
+        }
+        appliedSearchKeyword = normalizedKeyword
+        DispatchQueue.main.async {
+          if let targetID {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+              proxy.scrollTo(targetID, anchor: .top)
+            }
+          }
+          isApplyingSearchChange = false
+        }
+      }
+      .onAppear {
+        if memberOrderSnapshot.isEmpty {
+          memberOrderSnapshot = members.map(\.accountId)
+        }
+        appliedSearchKeyword = viewModel.state.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+      }
+      .transaction { transaction in
+        transaction.animation = nil
       }
     }
-    .listStyle(.plain)
-    .environment(\.defaultMinListRowHeight, 0)
-    .scrollDismissesKeyboard(.immediately)
-    .scrollContentBackground(.hidden)
-    .background(memberListToken.pageBackground)
-    .transaction { transaction in
-      transaction.animation = nil
+  }
+
+  private func updateTopVisibleMember(with frames: [NETeamVisibleMemberFrame]) {
+    topVisibleMemberID = frames
+      .filter { $0.frame.maxY > 0 }
+      .min { $0.frame.minY < $1.frame.minY }?
+      .accountId
+  }
+
+  private func restoreMemberAnchorIfNeeded(previousAccountIds: [String],
+                                           currentAccountIds: [String],
+                                           visibleAccountIds: Set<String>,
+                                           proxy: ScrollViewProxy) {
+    guard let anchor = topVisibleMemberID,
+          visibleAccountIds.contains(anchor),
+          let previousIndex = previousAccountIds.firstIndex(of: anchor),
+          let currentIndex = currentAccountIds.firstIndex(of: anchor) else {
+      return
+    }
+    guard previousIndex != currentIndex else {
+      return
+    }
+    DispatchQueue.main.async {
+      guard !isApplyingSearchChange else { return }
+      var transaction = Transaction()
+      transaction.disablesAnimations = true
+      withTransaction(transaction) {
+        proxy.scrollTo(anchor, anchor: .top)
+      }
+    }
+  }
+
+  @ViewBuilder
+  private var memberLoadStatusRow: some View {
+    if viewModel.state.isLoadingMembers {
+      HStack {
+        Spacer()
+        ProgressView()
+          .tint(memberListToken.accent)
+        Spacer()
+      }
+      .frame(minHeight: 44)
+      .listRowSeparator(.hidden)
+      .listRowBackground(memberListToken.rowBackground)
+    } else if let message = viewModel.state.memberLoadErrorMessage {
+      Button {
+        viewModel.load()
+      } label: {
+        HStack(spacing: 8) {
+          Image(systemName: "arrow.clockwise")
+          Text(message)
+            .lineLimit(2)
+        }
+        .font(.system(size: 14))
+        .foregroundStyle(memberListToken.accent)
+        .frame(maxWidth: .infinity, minHeight: 44)
+      }
+      .buttonStyle(.plain)
+      .listRowSeparator(.hidden)
+      .listRowBackground(memberListToken.rowBackground)
     }
   }
 
@@ -197,6 +318,7 @@ public struct TeamMemberListView: View {
         teamType: teamType,
         displayScope: NETeamMemberDisplayScope(listScope: scope),
         config: config,
+        searchKeyword: viewModel.state.searchText,
         onTap: {
           openMemberProfile(member)
         }
@@ -323,6 +445,8 @@ public struct TeamMemberListView: View {
       return viewModel.state.kind.isDiscuss
         ? NETeamUIKitSwiftUIBundle.localized(NETeamLocalizableKey.discussMember, value: "Temp Group Member")
         : NETeamUIKitSwiftUIBundle.localized(NETeamLocalizableKey.members, value: "Members")
+    @unknown default:
+      return NETeamUIKitSwiftUIBundle.localized(NETeamLocalizableKey.members, value: "Members")
     }
   }
 
@@ -407,9 +531,8 @@ public struct TeamMemberListView: View {
     style == .fun ? 16 : 36
   }
 
-  private var managerAddRowHeight: CGFloat {
-    style == .fun ? 56 : 46
-  }
+  /// Swift 两种皮肤的管理员添加行都是 46（FunTeamManagerListController:50-57）。
+  private var managerAddRowHeight: CGFloat { 46 }
 
   private var isEnglish: Bool {
     let languageCode = Locale.current.languageCode?.lowercased() ?? ""
@@ -489,4 +612,6 @@ public struct TeamMemberListView: View {
     }
     return style == .fun ? FunTeamThemeToken.default : NormalTeamThemeToken.default
   }
+
+  private static let memberScrollSpace = "teamMemberList"
 }

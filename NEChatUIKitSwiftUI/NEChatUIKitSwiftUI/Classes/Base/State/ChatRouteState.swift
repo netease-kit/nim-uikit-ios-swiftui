@@ -6,6 +6,7 @@ import Foundation
 import NEChatKit
 
 public struct ChatRouteState: Equatable {
+  var readReceiptPresentationSource: ChatReadReceiptPresentationSource? = nil
   public var currentRoute: NEChatSwiftUIRoute?
   public var handlingState: NEChatKitRouteHandlingState
 

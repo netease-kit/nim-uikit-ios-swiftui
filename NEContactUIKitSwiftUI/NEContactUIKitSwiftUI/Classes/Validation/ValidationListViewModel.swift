@@ -5,7 +5,7 @@
 import Combine
 import Foundation
 import NEChatKit
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import NIMSDK
 
 public enum ValidationRowKind: Equatable {
@@ -24,7 +24,7 @@ public enum ValidationListTab: String, CaseIterable, Identifiable {
     case .friend:
       return NEContactUIKitSwiftUIBundle.localized("contact_friend", value: "Friend")
     case .team:
-      return NECommonUIKitSwiftUIBundle.localized("team_group", fallback: "Team")
+      return NEBaseUIKitSwiftUIBundle.localized("team_group", fallback: "Team")
     }
   }
 }

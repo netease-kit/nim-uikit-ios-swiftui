@@ -4,7 +4,7 @@
 
 import Foundation
 import NEChatKit
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 
 public enum NEConversationUIKitSwiftUIBundle {
   public static let bundle: Bundle = {
@@ -72,7 +72,7 @@ enum NEConversationErrorMessageMapper {
     case protocolSendFailed, protocolTimeout:
       return networkMessage()
     default:
-      return fallbackMessage ?? NECommonUIKitSwiftUIBundle.localized("failed_operation", fallback: "Failure")
+      return fallbackMessage ?? NEBaseUIKitSwiftUIBundle.localized("failed_operation", fallback: "Failure")
     }
   }
 

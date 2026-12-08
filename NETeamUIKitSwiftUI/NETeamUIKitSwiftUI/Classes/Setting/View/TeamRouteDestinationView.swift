@@ -54,7 +54,8 @@ struct TeamRouteDestinationView: View {
         onCompleted(route)
       })
     case let .editAvatar(teamId, teamType):
-      return AnyView(TeamAvatarEditView(teamId: teamId, style: style, teamType: teamType, token: token) {
+      return AnyView(TeamAvatarEditView(teamId: teamId, style: style, teamType: teamType,
+        token: token, onBack: onBack) {
         onCompleted(route)
       })
     case let .editIntroduce(teamId, teamType):

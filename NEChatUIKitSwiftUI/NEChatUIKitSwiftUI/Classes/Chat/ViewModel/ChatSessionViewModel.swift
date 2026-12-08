@@ -5,8 +5,9 @@
 import Combine
 import Foundation
 import NEChatKit
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import NIMSDK
+import UIKit
 
 private let initialBottomPinDurationNanoseconds: UInt64 = 2_000_000_000
 private let initialLatestScrollTargetFallbackNanoseconds: UInt64 = 1_200_000_000
@@ -44,12 +45,13 @@ public struct NEChatKitResourceDownloader: ChatResourceDownloading {
 
 @MainActor
 public final class ChatSessionViewModel: ObservableObject {
-  @Published public private(set) var state: ChatSessionState
+  @ChatPresentationPublished public private(set) var state: ChatSessionState
 
   public let context: ChatSessionContext
   public let config: ChatSwiftUIConfig
 
   private let listenerBinder = ChatListenerBinder()
+  private var messageSendListenerToken: NEChatKitListenerToken?
   private let networkReachabilityManager = NENetworkReachabilityManager()
   private let historyLoader: ChatHistoryLoading
   private let sendPipeline: ChatTextSending
@@ -61,16 +63,14 @@ public final class ChatSessionViewModel: ObservableObject {
   private let resourceDownloader: ChatResourceDownloading
   private let clientEventSource: IMKitClient
   private let topicRepo: TopicRepo
-  private let aiRepo: AIRepo
   private let currentAccountProvider: () -> String?
   private let isApplicationActiveProvider: () -> Bool
+  // Construction-only input; nil retains the client's live transport checks.
+  private var historyTransportReadyProvider: (() -> Bool)?
   private var currentTopic: V2NIMTopic?
   private var didAppear = false
+  @ChatPresentationPublished private var presentationOwnership = ChatPresentationOwnership()
   private var pageVisibilityGeneration = UUID()
-  private var selectedInputTranslationLanguage: String
-  private var inputTranslationRequestId: String?
-  private var inputTranslationBatch: InputTranslationBatch?
-  private var translatedInputMentions = [ChatMentionState]()
   private var voiceToTextRequestIds = [String: UUID]()
   private var aiStreamActionRequestIds = [String: UUID]()
   private var aiStreamRefreshGeneration = 0
@@ -86,9 +86,11 @@ public final class ChatSessionViewModel: ObservableObject {
   private var establishedTextSelectionMessageIds = Set<String>()
   private var replyResolutionRequestIds = [String: UUID]()
   private var historyRequestGeneration = 0
+  private var newMessageIndicatorAnchorCutoffTime: TimeInterval?
   private var operationRequestGeneration = 0
   private var boundaryRequestGeneration = 0
   private var nativeBoundaryPresentationLifecycle: NativeBoundaryPresentationLifecycle?
+  private let presentationViewStatusInvalidationSubject = PassthroughSubject<Void, Never>()
   private var voiceRecordingGeneration = 0
   private var audioPlaybackGeneration = 0
   private var mediaDownloadGenerationByMessageId = [String: Int]()
@@ -105,6 +107,8 @@ public final class ChatSessionViewModel: ObservableObject {
   private var topicRequestGeneration = 0
   private var moreActionRefreshGeneration = 0
   private var mentionSelectionGeneration = 0
+  /// 记录唤起 @ 成员选择前输入框是否处于编辑态，选择页关闭后据此恢复键盘。
+  private var restoresInputFocusAfterMentionSelection = false
   private var userProfileRouteGeneration = 0
   private var teamLifecycleRequestGeneration = 0
   private var teamTitleRequestGeneration = 0
@@ -162,7 +166,7 @@ public final class ChatSessionViewModel: ObservableObject {
   private var remoteTypingTimeoutTask: Task<Void, Never>?
   private var lastSentTypingState = false
   private var subscribedPresenceAccountId: String?
-  private var messageContextById = [String: V2NIMMessage]()
+  private var messageContextById = [ChatMessageContextKey: V2NIMMessage]()
   private var oldestHistoryAnchorMessage: V2NIMMessage?
   private var newestHistoryAnchorMessage: V2NIMMessage?
   private var pinnedMessageInfoById = [String: PinnedMessageDisplayInfo]()
@@ -200,24 +204,6 @@ public final class ChatSessionViewModel: ObservableObject {
     var textHighlights: [MessageTextHighlightState]
   }
 
-  private struct InputTranslationSegment {
-    var sourceText: String
-    var outputPrefix: String
-    var outputSuffix: String
-    var translatedText: String?
-    var mention: ChatMentionState?
-  }
-
-  private struct InputTranslationBatch {
-    var requestId: String
-    var accountId: String
-    var promptKey: String
-    var targetLanguage: String
-    var segments: [InputTranslationSegment]
-    var activeSegmentIndex: Int?
-    var activeRequestId: String?
-  }
-
   private struct PendingNewMessageItem: Equatable {
     var primaryId: String
     var aliases: Set<String>
@@ -235,6 +221,44 @@ public final class ChatSessionViewModel: ObservableObject {
     }
   }
 
+  public static func makeForOwnedPresentation(context: ChatSessionContext,
+              config: ChatSwiftUIConfig = ChatSwiftUIConfig(),
+              initialRows: [MessageRowState] = [],
+              initialMessages: [V2NIMMessage],
+              historyLoader: ChatHistoryLoading = NEChatKitHistoryLoader(),
+              sendPipeline: ChatTextSending = NEChatKitSendPipeline(),
+              operationPerformer: ChatMessageOperationPerforming = NEChatKitMessageOperationPerformer(),
+              outgoingMessageFactory: ChatOutgoingMessageFactory = ChatOutgoingMessageFactory(),
+              aiStreamActionPerformer: AIStreamActionPerforming? = nil,
+              readReceiptLoader: ChatReadReceiptStateLoading = NEChatKitReadReceiptStateLoader(),
+              readSynchronizer: ChatReadSynchronizing = NEChatKitReadSynchronizer(),
+              resourceDownloader: ChatResourceDownloading = NEChatKitResourceDownloader(),
+              clientEventSource: IMKitClient = .instance,
+              topicRepo: TopicRepo = .shared,
+              currentAccountProvider: @escaping () -> String? = { IMKitClient.instance.account() },
+              isApplicationActiveProvider: (() -> Bool)? = nil) -> ChatSessionViewModel {
+    let model = ChatSessionViewModel(
+      context: context,
+      config: config,
+      initialRows: initialRows,
+      historyLoader: historyLoader,
+      sendPipeline: sendPipeline,
+      operationPerformer: operationPerformer,
+      outgoingMessageFactory: outgoingMessageFactory,
+      aiStreamActionPerformer: aiStreamActionPerformer,
+      readReceiptLoader: readReceiptLoader,
+      readSynchronizer: readSynchronizer,
+      resourceDownloader: resourceDownloader,
+      clientEventSource: clientEventSource,
+      topicRepo: topicRepo,
+      currentAccountProvider: currentAccountProvider,
+      isApplicationActiveProvider: isApplicationActiveProvider
+    )
+    model.cacheExactMessageContext(context.pendingMessages)
+    model.cacheExactMessageContext(initialMessages)
+    return model
+  }
+
   public init(context: ChatSessionContext,
               config: ChatSwiftUIConfig = ChatSwiftUIConfig(),
               initialRows: [MessageRowState] = [],
@@ -248,7 +272,6 @@ public final class ChatSessionViewModel: ObservableObject {
               resourceDownloader: ChatResourceDownloading = NEChatKitResourceDownloader(),
               clientEventSource: IMKitClient = .instance,
               topicRepo: TopicRepo = .shared,
-              aiRepo: AIRepo = .shared,
               currentAccountProvider: @escaping () -> String? = { IMKitClient.instance.account() },
               isApplicationActiveProvider: (() -> Bool)? = nil) {
     self.context = context
@@ -265,12 +288,10 @@ public final class ChatSessionViewModel: ObservableObject {
     self.resourceDownloader = resourceDownloader
     self.clientEventSource = clientEventSource
     self.topicRepo = topicRepo
-    self.aiRepo = aiRepo
     self.currentAccountProvider = currentAccountProvider
     self.isApplicationActiveProvider = isApplicationActiveProvider ?? config.isApplicationActiveProvider
+    newMessageIndicatorAnchorCutoffTime = context.anchorMessage?.createTime
     currentTopic = context.topic
-    let accountId = currentAccountProvider() ?? ""
-    selectedInputTranslationLanguage = UserDefaults.standard.string(forKey: accountId + "_language") ?? ""
     state = ChatSessionState(phase: .idle, rows: initialRows)
     refreshInitialP2PPresenceState()
     refreshTopicState()
@@ -283,6 +304,20 @@ public final class ChatSessionViewModel: ObservableObject {
       isHistoryContextActive = true
     }
     updateInputSendEnabledState()
+    _state.bindNotification { [weak self] in self?.objectWillChange.send() }
+    _presentationOwnership.bindNotification { [weak self] in self?.objectWillChange.send() }
+  }
+
+  convenience init(context: ChatSessionContext,
+                   config: ChatSwiftUIConfig,
+                   historyLoader: ChatHistoryLoading,
+                   currentAccountProvider: @escaping () -> String?,
+                   isApplicationActiveProvider: (() -> Bool)?,
+                   historyTransportReadyProvider: (() -> Bool)?) {
+    self.init(context: context, config: config, historyLoader: historyLoader,
+              currentAccountProvider: currentAccountProvider,
+              isApplicationActiveProvider: isApplicationActiveProvider)
+    self.historyTransportReadyProvider = historyTransportReadyProvider
   }
 
   deinit {
@@ -298,6 +333,29 @@ public final class ChatSessionViewModel: ObservableObject {
       context.conversationId
   }
 
+  public var isBotSubSession: Bool {
+    context.kind == .botSubSession
+  }
+
+  public var canManageCurrentBotSubSession: Bool {
+    isBotSubSession && currentTopic != nil && state.topic?.isRemoved != true
+  }
+
+  public var shouldShowBotSubSessionGuide: Bool {
+    isBotSubSession && currentTopic == nil && state.rows.isEmpty
+  }
+
+  public var botSubSessionGuideTitle: String {
+    let values = [context.sessionName, context.title, state.sessionTitle]
+    for value in values {
+      let title = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      if !title.isEmpty {
+        return title
+      }
+    }
+    return V2NIMConversationIdUtil.conversationTargetId(context.conversationId) ?? context.conversationId
+  }
+
   public var timelineScrollTarget: ChatTimelineScrollTarget? {
     state.timelineScrollTarget
   }
@@ -311,6 +369,22 @@ public final class ChatSessionViewModel: ObservableObject {
   }
 
   public func onAppear() {
+    guard presentationOwnership.acceptsCallbacks else { return }
+    // Managed hosts enter only after the matching ChatView really mounts.
+    if presentationOwnership.phase == .owned {
+      guard presentationOwnership.isMounted else { return }
+      _state.withObservationBatch {
+        _presentationOwnership.withObservationBatch {
+          presentationOwnership.didEnterCore()
+          beginConversationPresentationIfNeeded()
+        }
+      }
+      return
+    }
+    beginConversationPresentationIfNeeded()
+  }
+
+  private func beginConversationPresentationIfNeeded() {
     nativeBoundaryPageDidAppearIfNeeded()
     isSystemNetworkReachable = clientEventSource.swiftUICurrentNetworkAvailable
     isSDKTransportConnectedAfterNetworkBreak =
@@ -323,9 +397,11 @@ public final class ChatSessionViewModel: ObservableObject {
     didAppear = true
     refreshMoreActions()
     attachListeners()
+    attachMessageSendListenerIfNeeded()
     if IMKitConfigCenter.shared.enableAIUser {
       NEAIUserManager.shared.getAIUserList()
     }
+    setCurrentConversation(context.conversationId)
     clearConversationUnreadForChatLifecycle()
     loadInitialIfNeeded()
     if !state.rows.isEmpty {
@@ -344,18 +420,18 @@ public final class ChatSessionViewModel: ObservableObject {
   }
 
   public func onDisappear() {
-    guard didAppear else {
+    guard acceptsPresentationCallbacks, didAppear else {
       return
     }
-    if state.route.currentRoute == nil, isPageVisible {
-      clearConversationUnreadForChatLifecycle()
+    flushAndPausePresentationBeforeExit()
+    // An owned view disappearing can be a push or system cover. Its host is
+    // responsible for the explicit end fence before a replacement is mounted.
+    if presentationOwnership.phase == .owned {
+      sendLocalTypingStateIfNeeded(false, force: true)
+      stopActiveMedia()
+      return
     }
-    flushPendingReadStateBeforePageExit()
-    // UIKit clears isCurrentPage in viewWillDisappear for every exit path.
-    // Keep the same invariant so a retained SwiftUI chat cannot send reads
-    // while an outer navigation destination covers it.
-    setPageVisible(false)
-    nativeBoundaryPageDidDisappearIfNeeded()
+    guard presentationOwnership.phase == .legacy else { return }
     // SwiftUI may clear currentRoute before delivering onDisappear for a
     // system boundary or full-screen preview. The route-scoped timeline
     // snapshot remains the reliable signal that this chat is only covered.
@@ -366,7 +442,26 @@ public final class ChatSessionViewModel: ObservableObject {
       stopActiveMedia()
       return
     }
+    finishConversationPresentationExit(
+      preservingNativeBoundaryRequest: state.route.handlingState == .handling
+    )
+  }
+
+  private func flushAndPausePresentationBeforeExit() {
+    if state.route.currentRoute == nil, isPageVisible {
+      clearConversationUnreadForChatLifecycle()
+    }
+    flushPendingReadStateBeforePageExit()
+    // UIKit clears isCurrentPage in viewWillDisappear for every exit path.
+    // Keep the same invariant so a retained SwiftUI chat cannot send reads
+    // while an outer navigation destination covers it.
+    setPageVisible(false)
+    nativeBoundaryPageDidDisappearIfNeeded()
+  }
+
+  private func finishConversationPresentationExit(preservingNativeBoundaryRequest: Bool) {
     didAppear = false
+    setCurrentConversation("")
     config.conversationAtReminderClearHandler?(context.conversationId)
     if shouldCaptureTimelineRestoreOnDisappear {
       if !hasRouteTimelineRestoreSnapshot {
@@ -381,9 +476,145 @@ public final class ChatSessionViewModel: ObservableObject {
     sendLocalTypingStateIfNeeded(false, force: true)
     stopActiveMedia()
     listenerBinder.cancel()
-    invalidateTransientRequests(
-      preservingNativeBoundaryRequest: state.route.handlingState == .handling
+    detachMessageSendListener()
+    invalidateTransientRequests(preservingNativeBoundaryRequest: preservingNativeBoundaryRequest)
+  }
+
+  public var presentationOwner: ChatPresentationOwner? { presentationOwnership.owner }
+  var hasActiveNativeBoundaryPresentation: Bool { nativeBoundaryPresentationLifecycle != nil }
+  var presentationViewStatusInvalidations: AnyPublisher<Void, Never> {
+    presentationViewStatusInvalidationSubject.eraseToAnyPublisher()
+  }
+  public var isPresentationEnded: Bool {
+    presentationOwnership.phase == .ending || presentationOwnership.phase == .ended
+  }
+
+  /// Binds identity only. No listener, read or history work starts before mount.
+  @discardableResult
+  public func beginPresentationOwnership(_ owner: ChatPresentationOwner) -> Bool {
+    guard presentationOwnership.phase != .legacy || !didAppear else { return false }
+    let projection = presentationOwnership.phase == .legacy
+      ? ChatMessagePresentationProjection(owner: owner, rows: state.rows) : nil
+    let accepted = _state.withObservationBatch {
+      _presentationOwnership.withObservationBatch {
+        if let projection { _state.enableCommittedObservation(projecting: projection.project) }
+        else { _state.enableCommittedObservation() }
+        _presentationOwnership.enableCommittedObservation()
+        guard presentationOwnership.begin(owner) else { return false }
+        if let projection {
+          cacheExactMessageContext(context.pendingMessages)
+          migratePresentationKeys(using: projection)
+          indexPresentationMessages()
+        }
+        return true
+      }
+    }
+    return accepted && presentationOwnership.owner == owner && presentationOwnership.phase == .owned
+  }
+
+  private func migratePresentationKeys(using projection: ChatMessagePresentationProjection) {
+    func key(_ value: String) -> String { projection.presentationID(for: value) ?? value }
+    func rekey<Value>(_ values: [String: Value]) -> [String: Value] {
+      var result = [String: Value]()
+      for (old, value) in values { result[key(old)] = value }
+      return result
+    }
+    selectedMessageText = rekey(selectedMessageText)
+    operationPluginItems = rekey(operationPluginItems)
+    establishedTextSelectionMessageIds = Set(establishedTextSelectionMessageIds.map(key))
+    visibleTimelineRowIds = Set(visibleTimelineRowIds.map(key))
+    visibleTimelineAnchorId = visibleTimelineAnchorId.map(key)
+    lastStableVisibleTimelineAnchorId = lastStableVisibleTimelineAnchorId.map(key)
+    timelineRestoreAnchorId = timelineRestoreAnchorId.map(key)
+    timelineRestoreBottomMessageId = timelineRestoreBottomMessageId.map(key)
+    pendingPrependAnchorId = pendingPrependAnchorId.map(key)
+    pendingPrependLoadedTailId = pendingPrependLoadedTailId.map(key)
+  }
+
+  public func updatePresentationVisibility(_ value: ChatPresentationVisibility,
+                                           owner: ChatPresentationOwner) {
+    guard presentationOwnership.update(value, owner: owner) else { return }
+    setPageVisible(value.contentVisible)
+  }
+
+  /// A content callback cannot overwrite newer host visibility or focus input.
+  func presentationVisibilityDidChange(_ change: ChatPresentationVisibilityChange,
+                                       owner: ChatPresentationOwner) {
+    guard presentationOwnership.update(change, owner: owner) else { return }
+    setPageVisible(presentationOwnership.visibility.contentVisible)
+  }
+
+  func presentationVisibility(owner: ChatPresentationOwner) -> ChatPresentationVisibility? {
+    guard presentationOwnership.owner == owner,
+          presentationOwnership.phase == .owned else { return nil }
+    return presentationOwnership.visibility
+  }
+
+  /// Synchronous UI cleanup acknowledgement, not completion of SDK requests.
+  @discardableResult
+  public func endPresentationOwnership(_ owner: ChatPresentationOwner) -> Bool {
+    if presentationOwnership.phase == .ended {
+      return presentationOwnership.owner == owner
+    }
+    let accepted = _state.withObservationBatch {
+      _presentationOwnership.withObservationBatch {
+        guard presentationOwnership.startEnding(owner) else { return false }
+        if presentationOwnership.didBeginCore {
+          // Preserve the original visible/route conditions until the shared flush.
+          flushAndPausePresentationBeforeExit()
+          finishConversationPresentationExit(preservingNativeBoundaryRequest: false)
+        } else {
+          // A never-mounted owner must not clear another VM's current conversation.
+          // Its presentation boundary still cannot accept a delayed result.
+          boundaryRequestGeneration += 1
+        }
+        nativeBoundaryPresentationLifecycle = nil
+        discardTimelinePositionRestore()
+        var next = state
+        next.route = ChatRouteState()
+        next.pendingConfirmation = nil
+        next.pendingActionPresentation = nil
+        next.legacyPendingPresentationTargets = nil
+        state = next
+        presentationOwnership.finishEnding()
+        return true
+      }
+    }
+    if accepted { presentationViewStatusInvalidationSubject.send(()) }
+    return accepted
+  }
+
+  func presentationDidMount(owner: ChatPresentationOwner,
+                            initialVisibility: ChatPresentationVisibility) {
+    guard presentationOwnership.mount(owner, initialVisibility: initialVisibility) else { return }
+    onAppear()
+  }
+
+  func presentationDidUnmount(owner: ChatPresentationOwner) {
+    guard presentationOwnership.owner == owner,
+          presentationOwnership.phase == .owned else { return }
+    // Flush while the last actual visibility is still available.
+    onDisappear()
+    _ = presentationOwnership.unmount(owner)
+  }
+
+  private var acceptsPresentationCallbacks: Bool { presentationOwnership.acceptsCallbacks }
+
+  /// 注册页面级发送前拦截。同步回调优先；仅在只配置异步回调时才使用异步。
+  private func attachMessageSendListenerIfNeeded() {
+    guard messageSendListenerToken == nil,
+          config.beforeSend != nil || config.beforeSendCompletion != nil else {
+      return
+    }
+    messageSendListenerToken = ChatRepo.shared.addMessageSendEventListener(
+      NEMessageSendEvent(beforeSend: config.beforeSend,
+                         beforeSendAsync: config.beforeSendCompletion)
     )
+  }
+
+  private func detachMessageSendListener() {
+    messageSendListenerToken?.cancel()
+    messageSendListenerToken = nil
   }
 
   private var shouldCaptureTimelineRestoreOnDisappear: Bool {
@@ -415,6 +646,10 @@ public final class ChatSessionViewModel: ObservableObject {
   }
 
   public func loadOlderMessages(visibleAnchorId: String? = nil) {
+    loadOlderPresentationMessages(visibleAnchorId: visibleAnchorId.flatMap(legacyPresentationID))
+  }
+
+  func loadOlderPresentationMessages(visibleAnchorId: String?) {
     guard canLoadOlderMessages else {
       logHistoryTriggerBlocked(
         reason: "viewModelGuard",
@@ -431,7 +666,7 @@ public final class ChatSessionViewModel: ObservableObject {
       matching: [
         visibleAnchorId,
         visibleTimelineAnchorId,
-        state.rows.first?.id,
+        state.rows.first?.uiID,
       ]
     )
     pendingPrependAnchorId = prependAnchorId
@@ -603,7 +838,6 @@ public final class ChatSessionViewModel: ObservableObject {
     state.input.isRichTextExpanded = isExpanded
     if isExpanded {
       state.input.mode = .text
-      state.inputTranslation = nil
       inputAreaDidExpand()
     }
     updateInputSendEnabledState()
@@ -618,6 +852,9 @@ public final class ChatSessionViewModel: ObservableObject {
     }
     guard state.input.mode != mode else {
       return
+    }
+    if mode == .emoji {
+      state.input.resetEmotionPanel()
     }
     state.input.mode = mode
     if mode != .text {
@@ -682,7 +919,6 @@ public final class ChatSessionViewModel: ObservableObject {
       state.input.mode = .text
     }
     state.input.isRichTextExpanded = false
-    state.inputTranslation = nil
     state.input.collapseRevision += 1
   }
 
@@ -705,7 +941,6 @@ public final class ChatSessionViewModel: ObservableObject {
     if state.input.mode != .text {
       state.input.mode = .text
     }
-    state.inputTranslation = nil
     state.input.collapseRevision += 1
   }
 
@@ -901,6 +1136,11 @@ public final class ChatSessionViewModel: ObservableObject {
       return
     }
 
+    // 对齐 Swift 的 @ 成员选择页：选择页接管聊天页时先结束输入编辑，
+    // 否则宿主呈现的选择面板/选择页会被仍然弹出的键盘遮住。
+    restoresInputFocusAfterMentionSelection = isInputAreaFocused
+    dismissInputKeyboard()
+
     mentionSelectionGeneration += 1
     let generation = mentionSelectionGeneration
     if request.source == .teamMembers {
@@ -984,13 +1224,13 @@ public final class ChatSessionViewModel: ObservableObject {
       cancelActiveVoiceRecording()
     }
 
-    guard let messageId = state.audioPlayback.messageId else {
+    guard let messageId = state.audioPlayback.uiMessageID else {
       return
     }
 
     audioPlaybackGeneration += 1
     let generation = audioPlaybackGeneration
-    state.audioPlayback = ChatAudioPlaybackState()
+    state.audioPlayback = makeAudioPlaybackState()
 
     guard let row = row(id: messageId),
           let audio = audioState(from: row.content) else {
@@ -1007,20 +1247,20 @@ public final class ChatSessionViewModel: ObservableObject {
           guard let self, self.audioPlaybackGeneration == generation else {
             return
           }
-          self.state.audioPlayback = ChatAudioPlaybackState()
+          self.state.audioPlayback = self.makeAudioPlaybackState()
         }
       }
       return
     }
 
     updateAudioPlayingState(messageId: messageId, isPlaying: false)
-    let request = ChatAudioPlaybackRequest(messageId: messageId, audio: audio, context: context)
+    let request = ChatAudioPlaybackRequest(messageId: row.id, audio: audio, context: context)
     config.audioPlaybackHandler?.stopAudio(request) { [weak self] _ in
       Task { @MainActor in
         guard let self, self.audioPlaybackGeneration == generation else {
           return
         }
-        self.state.audioPlayback = ChatAudioPlaybackState()
+        self.state.audioPlayback = self.makeAudioPlaybackState()
       }
     }
   }
@@ -1069,7 +1309,7 @@ public final class ChatSessionViewModel: ObservableObject {
   }
 
   public func handleMoreAction(_ action: ChatMoreActionState) {
-    guard state.input.isEnabled else {
+    guard acceptsPresentationCallbacks, state.input.isEnabled else {
       return
     }
     if state.input.recording.isActive || state.input.isRecording {
@@ -1081,11 +1321,6 @@ public final class ChatSessionViewModel: ObservableObject {
           currentAction.isEnabled else {
       refreshMoreActions()
       showOperationUnavailableToast()
-      return
-    }
-
-    if currentAction.id == .translate {
-      openInputTranslation()
       return
     }
 
@@ -1104,6 +1339,7 @@ public final class ChatSessionViewModel: ObservableObject {
           guard let self = self, self.boundaryRequestGeneration == generation else {
             return
           }
+          defer { self.presentationViewStatusInvalidationSubject.send(()) }
           self.finishNativeBoundaryPresentation(
             keepsTimelineHidden: self.nativeBoundaryResultKeepsTimelineHidden(result)
           )
@@ -1158,6 +1394,132 @@ public final class ChatSessionViewModel: ObservableObject {
     openUserSetting()
   }
 
+  public func updateCurrentBotSubSessionName(_ name: String,
+                                             completion: @escaping (NSError?) -> Void) {
+    performBotSubSessionRename(name, windowUI: nil, completion: completion)
+  }
+
+  @discardableResult
+  func updateWindowBotSubSessionName(_ name: String, ui: BotSubSessionWindowRequestUI,
+                                     completion: @escaping (NSError?) -> Void) -> Bool {
+    guard ui.isCurrentSource(), canManageCurrentBotSubSession else { return false }
+    guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+      showWindowBotRenameValidation(ui)
+      return false
+    }
+    performBotSubSessionRename(name, windowUI: ui, completion: completion)
+    return true
+  }
+
+  func showWindowBotRenameValidation(_ ui: BotSubSessionWindowRequestUI) {
+    publishWindowBotToast(BotSubSessionWindowUIStrings.emptyName, style: .warning, ui: ui)
+  }
+
+  private func performBotSubSessionRename(_ name: String, windowUI: BotSubSessionWindowRequestUI?,
+                                          completion: @escaping (NSError?) -> Void) {
+    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard canManageCurrentBotSubSession,
+          let currentTopic,
+          !trimmed.isEmpty else {
+      completion(nil)
+      return
+    }
+    guard state.clientRuntime.shouldShowNetworkWarning == false else {
+      let error = NSError(domain: NSURLErrorDomain, code: NSURLErrorNotConnectedToInternet)
+      if let windowUI {
+        publishWindowBotToast(BotSubSessionWindowUIStrings.networkError, style: .warning, ui: windowUI)
+      } else {
+        state.toast = ChatToastState(
+          message: NEChatUIKitSwiftUIBundle.localized(
+            "bot_sub_session_network_error", value: "Network error. Please check your network settings"),
+          style: .warning)
+      }
+      completion(error)
+      return
+    }
+    let params = V2NIMUpdateTopicParams()
+    params.topic = currentTopic
+    params.topicName = String(trimmed.prefix(20))
+    topicRepo.updateTopic(params) { [weak self] topic, error in
+      Task { @MainActor in
+        if let topic {
+          self?.currentTopic = topic
+          self?.refreshTopicState()
+        }
+        if let windowUI {
+          if error != nil {
+            self?.publishWindowBotToast(BotSubSessionWindowUIStrings.renameFailed, style: .error, ui: windowUI)
+          }
+        } else {
+          self?.state.toast = ChatToastState(
+            message: error == nil
+              ? NEChatUIKitSwiftUIBundle.localized("bot_sub_session_rename_success", value: "Renamed")
+              : NEChatUIKitSwiftUIBundle.localized("bot_sub_session_rename_failed", value: "Failed to rename. Please try again"),
+            style: error == nil ? .success : .error)
+        }
+        completion(error)
+      }
+    }
+  }
+
+  public func removeCurrentBotSubSession(completion: @escaping (NSError?) -> Void) {
+    _ = performBotSubSessionDelete(windowUI: nil, withdraw: nil, completion: completion)
+  }
+
+  @discardableResult
+  func removeWindowBotSubSession(ui: BotSubSessionWindowRequestUI,
+                                 withdraw: @escaping @MainActor () -> Void,
+                                 completion: @escaping (NSError?) -> Void) -> Bool {
+    guard ui.isCurrentSource() else { return false }
+    return performBotSubSessionDelete(windowUI: ui, withdraw: withdraw, completion: completion)
+  }
+
+  private func performBotSubSessionDelete(windowUI: BotSubSessionWindowRequestUI?,
+                                          withdraw: (@MainActor () -> Void)?,
+                                          completion: @escaping (NSError?) -> Void) -> Bool {
+    guard canManageCurrentBotSubSession, let currentTopic else {
+      if windowUI == nil { completion(nil) }
+      return false
+    }
+    if let windowUI {
+      // The original target is captured above, before this synchronous UI withdrawal.
+      withdraw?()
+      // Swift Chat alone has this post-withdraw network eligibility check.
+      guard state.clientRuntime.shouldShowNetworkWarning == false else {
+        publishWindowBotToast(BotSubSessionWindowUIStrings.networkError, style: .warning, ui: windowUI)
+        completion(NSError(domain: NSURLErrorDomain, code: NSURLErrorNotConnectedToInternet))
+        return true
+      }
+    }
+    let params = V2NIMRemoveTopicsParams()
+    params.topicList = [currentTopic]
+    topicRepo.removeTopics(params) { [weak self] error in
+      Task { @MainActor in
+        if error == nil {
+          self?.state.topic = ChatTopicState(
+            title: self?.topicDisplayTitle(currentTopic), isRemoved: true)
+        } else if let windowUI {
+          self?.publishWindowBotToast(BotSubSessionWindowUIStrings.deleteFailed, style: .error, ui: windowUI)
+        } else {
+          self?.state.toast = ChatToastState(
+            message: NEChatUIKitSwiftUIBundle.localized("bot_sub_session_delete_failed", value: "Failed to delete. Please try again"),
+            style: .error)
+        }
+        completion(error)
+      }
+    }
+    return true
+  }
+
+  private func publishWindowBotToast(_ message: String, style: ChatToastState.Style,
+                                     ui: BotSubSessionWindowRequestUI) {
+    // The policy reads original owner/occurrence/render qualification, not active-action state.
+    guard ui.isCurrentSource() else { return }
+    var value = ChatToastState(message: message, style: style)
+    value.presentationTarget = ui.toastTarget
+    state.toast = value
+  }
+
   public func focusTopMessage() {
     NEChatSwiftUILogger.log(
       "chatAction topBanner vmStart topId=\(state.topMessage?.id ?? "nil") rowId=\(state.topMessage?.row?.id ?? "nil") rowServerId=\(state.topMessage?.row?.serverId ?? "nil") rows=\(state.rows.count) currentTarget=\(state.timelineScrollTarget?.id ?? "nil") history=\(isHistoryContextActive) bottomVisible=\(isTimelineBottomVisible)"
@@ -1181,7 +1543,7 @@ public final class ChatSessionViewModel: ObservableObject {
       return
     }
 
-    if let loadedRow = row(id: topMessage.id) {
+    if let loadedRow = row(id: topMessage.uiID) {
       NEChatSwiftUILogger.log(
         "chatAction topBanner branch=focusLoadedRow rowId=\(loadedRow.id) topId=\(topMessage.id)"
       )
@@ -1201,7 +1563,14 @@ public final class ChatSessionViewModel: ObservableObject {
     guard case .teamTop = state.topMessage?.source else {
       return
     }
-    untopMessage(id: state.topMessage?.id)
+    if presentationOwnership.owner != nil {
+      guard let source = state.topMessage?.row else { return }
+      let loaded = loadedRowId(matching: source).flatMap { row(id: $0) }
+      let target = loaded ?? source
+      untopMessage(id: target.uiID, sourceRow: target)
+    } else {
+      untopMessage(id: state.topMessage?.id)
+    }
   }
 
   public func focusMessage(_ row: MessageRowState) {
@@ -1230,6 +1599,9 @@ public final class ChatSessionViewModel: ObservableObject {
        !sameMessage(pendingReplyAttachmentDownload.row, row) {
       self.pendingReplyAttachmentDownload = nil
     }
+    if let anchorTime = anchorMessage?.createTime ?? row.timestamp {
+      applyExplicitAnchorCutoff(anchorTime)
+    }
     if let anchorMessage {
       cacheMessageContext([anchorMessage])
     }
@@ -1254,7 +1626,7 @@ public final class ChatSessionViewModel: ObservableObject {
 
   public func focusReply(for row: MessageRowState) {
     guard state.multiSelect == nil else {
-      toggleSelection(for: row.id)
+      toggleSelection(presentationID: row.uiID)
       return
     }
 
@@ -1315,7 +1687,7 @@ public final class ChatSessionViewModel: ObservableObject {
     }
 
     let requestId = UUID()
-    replyResolutionRequestIds[row.id] = requestId
+    replyResolutionRequestIds[row.uiID] = requestId
     state.toast = ChatToastState(
       message: NEChatUIKitSwiftUIBundle.localized("chat_reply_loading", value: "Loading replied message"),
       style: .info
@@ -1323,12 +1695,12 @@ public final class ChatSessionViewModel: ObservableObject {
     ChatRepo.shared.findReplyMessage(reference: reference) { [weak self] replyMessage, _ in
       Task { @MainActor in
         guard let self,
-              self.replyResolutionRequestIds[row.id] == requestId,
-              self.row(id: row.id) != nil else {
+              self.replyResolutionRequestIds[row.uiID] == requestId,
+              self.row(id: row.uiID) != nil else {
           return
         }
-        self.replyResolutionRequestIds[row.id] = nil
-        self.updateReply(for: row.id, replyMessage: replyMessage)
+        self.replyResolutionRequestIds[row.uiID] = nil
+        self.updateReply(for: row.uiID, replyMessage: replyMessage)
         guard let replyMessage else {
           self.state.toast = ChatToastState(
             message: NEChatUIKitSwiftUIBundle.localized("message_not_found", value: "Message not found"),
@@ -1384,7 +1756,7 @@ public final class ChatSessionViewModel: ObservableObject {
   }
 
   public func scrollToLatest(animated: Bool = true) {
-    guard let lastId = state.rows.last?.id else {
+    guard let lastId = state.rows.last?.uiID else {
       loadInitialIfNeeded()
       return
     }
@@ -1601,27 +1973,74 @@ public final class ChatSessionViewModel: ObservableObject {
     isProgrammaticallyScrollingToLatest = false
   }
 
+  private func applyExplicitAnchorCutoff(_ anchorTime: TimeInterval) {
+    newMessageIndicatorAnchorCutoffTime = max(
+      newMessageIndicatorAnchorCutoffTime ?? anchorTime,
+      anchorTime
+    )
+    guard let cutoff = newMessageIndicatorAnchorCutoffTime else {
+      return
+    }
+    pendingHistoryNewMessages.removeAll { $0.createTime <= cutoff }
+    pendingNewMessageIds.removeAll { item in
+      pendingNewMessageCreateTime(for: item).map { $0 <= cutoff } ?? false
+    }
+    if pendingNewMessageIds.isEmpty {
+      setNewMessageIndicator(nil)
+    } else {
+      refreshNewMessageIndicatorState(
+        requiresLatestReload: state.newMessageIndicator?.requiresLatestReload == true
+      )
+    }
+  }
+
   private func commitLoadedExplicitAnchorPresentation(messageId: String) {
     let target = makeExplicitAnchorTarget(messageId: messageId)
     var nextState = state
     nextState.timelineScrollTarget = target
     nextState.timelinePresentationGeneration += 1
+    if presentationOwnership.owner != nil {
+      nextState.pendingConfirmation = nil
+      nextState.pendingActionPresentation = nil
+      nextState.legacyPendingPresentationTargets = nil
+    }
     state = nextState
+    finishLatestExplicitAnchorIfNeeded(
+      messageId: messageId,
+      hasMoreNewer: state.hasMoreNewer
+    )
     NEChatSwiftUILogger.log(
-      "messageJump focusedPresentation commit generation=\(nextState.timelinePresentationGeneration) rows=\(nextState.rows.count) target=\(target.id) messageId=\(target.messageId) loaded=true"
+      "messageJump focusedPresentation commit generation=\(nextState.timelinePresentationGeneration) rows=\(nextState.rows.count) target=\(target.id) messageId=\(target.uiMessageID) loaded=true"
     )
   }
 
-  private func makeExplicitAnchorTarget(messageId: String) -> ChatTimelineScrollTarget {
+  private func finishLatestExplicitAnchorIfNeeded(messageId: String,
+                                                   hasMoreNewer: Bool) {
+    guard !hasMoreNewer,
+          isLatestTimelineRow(messageId),
+          pendingCurrentMessages().isEmpty else {
+      return
+    }
+    receivedMessagesWhilePageHidden = false
+    isHistoryContextActive = false
+    isTimelineBottomVisible = true
+    clearPendingNewMessageIds()
+    setNewMessageIndicator(nil)
+  }
+
+  private func makeExplicitAnchorTarget(messageId: String, sourceRow: MessageRowState? = nil) -> ChatTimelineScrollTarget {
     scrollTargetSequence += 1
-    return ChatTimelineScrollTarget(
-      messageId: messageId,
+    let resolved = sourceRow ?? row(id: messageId)
+    var target = ChatTimelineScrollTarget(
+      messageId: resolved?.id ?? messageId,
       anchor: .center,
       sequence: scrollTargetSequence,
       animated: false,
       reason: .explicitAnchor,
       scopeId: scrollTargetScopeId
     )
+    target.presentationMessageID = resolved?.presentationIdentity
+    return target
   }
 
   private func beginFocusedHistoryReload(anchorRow: MessageRowState,
@@ -1675,139 +2094,6 @@ public final class ChatSessionViewModel: ObservableObject {
       currentRoute: .collectionMessages(conversationId: context.conversationId),
       handlingState: .queued
     )
-  }
-
-  public func openInputTranslation() {
-    guard ChatMoreActionPolicy.action(for: .translate, context: context, config: config)?.isEnabled == true else {
-      showOperationUnavailableToast()
-      return
-    }
-    if state.input.recording.isActive || state.input.isRecording {
-      cancelActiveVoiceRecording()
-    }
-    let languages = inputTranslationLanguages()
-    state.input.mode = .more
-    state.inputTranslation = ChatInputTranslationState(
-      selectedLanguage: inputTranslationSelectedLanguage(in: languages),
-      languages: languages
-    )
-  }
-
-  public func closeInputTranslation() {
-    inputTranslationRequestId = nil
-    inputTranslationBatch = nil
-    translatedInputMentions.removeAll()
-    state.inputTranslation = nil
-  }
-
-  public func selectInputTranslationLanguage(_ language: ChatTranslationLanguageState) {
-    guard var inputTranslation = state.inputTranslation else {
-      return
-    }
-    selectedInputTranslationLanguage = language.code
-    let accountId = currentAccountProvider() ?? ""
-    UserDefaults.standard.set(language.code, forKey: accountId + "_language")
-    inputTranslation.selectedLanguage = language.code
-    inputTranslation.phase = .idle
-    inputTranslation.translatedText = ""
-    inputTranslation.requestId = nil
-    inputTranslationRequestId = nil
-    inputTranslationBatch = nil
-    translatedInputMentions.removeAll()
-    state.inputTranslation = inputTranslation
-  }
-
-  public func startOrUseInputTranslation() {
-    guard var inputTranslation = state.inputTranslation else {
-      return
-    }
-    switch inputTranslation.phase {
-    case .translated:
-      let translatedText = inputTranslation.translatedText
-      guard !translatedText.isEmpty else {
-        return
-      }
-      applyInputTextState(text: translatedText, mentions: translatedInputMentions)
-      state.input.selectedRange = NSRange(location: state.input.text.utf16.count, length: 0)
-      inputTranslation.phase = .idle
-      inputTranslation.translatedText = ""
-      inputTranslation.requestId = nil
-      inputTranslationRequestId = nil
-      inputTranslationBatch = nil
-      translatedInputMentions.removeAll()
-      state.inputTranslation = inputTranslation
-    case .translating:
-      return
-    case .idle:
-      let sourceText = state.input.text
-      guard !sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-        inputTranslation.translatedText = ""
-        state.inputTranslation = inputTranslation
-        return
-      }
-      guard guardRuntimeAllowsNetworkOperation() else {
-        return
-      }
-      let requestId = UUID().uuidString
-      translatedInputMentions.removeAll()
-      inputTranslationRequestId = requestId
-      inputTranslation.phase = .translating
-      inputTranslation.translatedText = ""
-      inputTranslation.requestId = requestId
-      state.inputTranslation = inputTranslation
-      guard let aiTranslateUser = NEAIUserManager.shared.getAITranslateUser(),
-            let accountId = aiTranslateUser.accountId,
-            !accountId.isEmpty else {
-        finishInputTranslationAsUnavailable(requestId: requestId)
-        return
-      }
-      let promptKey = NEAIUserManager.shared.getTranslatePromptKey()
-      let segments = inputTranslationSegments(
-        sourceText: sourceText,
-        mentions: state.input.mentions
-      )
-      if segments.count > 1 || !state.input.mentions.isEmpty {
-        inputTranslationBatch = InputTranslationBatch(
-          requestId: requestId,
-          accountId: accountId,
-          promptKey: promptKey,
-          targetLanguage: inputTranslation.selectedLanguage,
-          segments: segments,
-          activeSegmentIndex: nil,
-          activeRequestId: nil
-        )
-        translateNextInputSegment()
-      } else {
-        inputTranslationBatch = nil
-        proxyInputTranslation(
-          text: sourceText,
-          accountId: accountId,
-          requestId: requestId,
-          batchRequestId: requestId,
-          promptKey: promptKey,
-          targetLanguage: inputTranslation.selectedLanguage
-        )
-      }
-    }
-  }
-
-  private func finishInputTranslationAsUnavailable(requestId: String) {
-    Task { @MainActor in
-      try? await Task.sleep(nanoseconds: 500_000_000)
-      guard inputTranslationRequestId == requestId else {
-        return
-      }
-      inputTranslationRequestId = nil
-      inputTranslationBatch = nil
-      translatedInputMentions.removeAll()
-      if var inputTranslation = state.inputTranslation,
-         inputTranslation.requestId == requestId {
-        inputTranslation.requestId = nil
-        inputTranslation.phase = .idle
-        state.inputTranslation = inputTranslation
-      }
-      showOperationUnavailableToast()
-    }
   }
 
   public func openAIRobots() {
@@ -1963,7 +2249,7 @@ public final class ChatSessionViewModel: ObservableObject {
       return false
     }
 
-    let request = ChatSendTextRequest(
+    var request = ChatSendTextRequest(
       conversationId: context.conversationId,
       context: activeContext,
       text: limitedText,
@@ -1973,6 +2259,14 @@ public final class ChatSessionViewModel: ObservableObject {
       mentionedAccountIds: validMentionedAccountIds,
       mentions: validMentions
     )
+    if let identity = state.input.reply?.presentationMessageID {
+      guard let row = presentationRow(id: identity), let target = exactMessageContext(for: row) else {
+        showOperationUnavailableToast()
+        return false
+      }
+      request.replyTarget = target
+      request.replyPresentationIdentity = identity
+    }
     sendLocalTypingStateIfNeeded(false, force: true)
     if let preparedTextSender = sendPipeline as? ChatPreparedTextSending {
       let message = preparedTextSender.makeTextMessage(for: request)
@@ -2008,7 +2302,7 @@ public final class ChatSessionViewModel: ObservableObject {
   private func sendTextRequest(_ request: ChatSendTextRequest,
                                pendingId: String,
                                mentions: [ChatMentionState]) {
-    let pendingRow = ChatMessageMapper.pendingTextRow(
+    var pendingRow = ChatMessageMapper.pendingTextRow(
       id: pendingId,
       conversationId: context.conversationId,
       senderId: currentAccountProvider(),
@@ -2016,25 +2310,27 @@ public final class ChatSessionViewModel: ObservableObject {
       richTextTitle: request.richTextTitle,
       mentions: mentions
     )
-    rememberOutgoingTextPresentation(pendingRow, aliases: [pendingId])
+    if presentationOwnership.owner != nil { pendingRow = applyingDisplayCaches(to: pendingRow) }
+    let presentationID = pendingRow.uiID
+    rememberOutgoingTextPresentation(pendingRow, aliases: [presentationID])
     upsertRows([pendingRow])
-    requestTimelineScroll(to: pendingId, anchor: .bottom)
-    let requestId = beginSendRequest(pendingId: pendingId)
+    requestTimelineScroll(to: presentationID, anchor: .bottom)
+    let requestId = beginSendRequest(pendingId: presentationID)
 
     sendPipeline.sendText(request) { [weak self] progress in
       Task { @MainActor in
-        guard let self, self.isSendRequestCurrent(pendingId: pendingId, requestId: requestId) else {
+        guard let self, self.isSendRequestCurrent(pendingId: presentationID, requestId: requestId) else {
           return
         }
-        self.updateDeliveryState(for: pendingId, deliveryState: .pending(progress: progress))
+        self.updateDeliveryState(for: presentationID, deliveryState: .pending(progress: progress))
       }
     } completion: { [weak self] result in
       Task { @MainActor in
-        guard let self, self.isSendRequestCurrent(pendingId: pendingId, requestId: requestId) else {
+        guard let self, self.isSendRequestCurrent(pendingId: presentationID, requestId: requestId) else {
           return
         }
-        self.finishSendRequest(pendingId: pendingId, requestId: requestId)
-        self.handleSendResult(result, pendingId: pendingId)
+        self.finishSendRequest(pendingId: presentationID, requestId: requestId)
+        self.handleSendResult(result, pendingId: presentationID)
       }
     }
   }
@@ -2045,7 +2341,7 @@ public final class ChatSessionViewModel: ObservableObject {
                                        mentions: [ChatMentionState],
                                        sender: ChatPreparedTextSending) {
     cacheMessageContext([message])
-    let pendingRow = ChatMessageMapper.pendingTextRow(
+    var pendingRow = ChatMessageMapper.pendingTextRow(
       id: pendingId,
       conversationId: context.conversationId,
       senderId: currentAccountProvider(),
@@ -2053,28 +2349,33 @@ public final class ChatSessionViewModel: ObservableObject {
       richTextTitle: request.richTextTitle,
       mentions: mentions
     )
+    if presentationOwnership.owner != nil {
+      pendingRow.sourceProvenance = .init(identity: ChatSDKMessageIdentity(message: message))
+    }
+    if presentationOwnership.owner != nil { pendingRow = applyingDisplayCaches(to: pendingRow) }
+    let presentationID = pendingRow.uiID
     rememberOutgoingTextPresentation(
       pendingRow,
-      aliases: newMessageAliases(for: message).union([pendingId])
+      aliases: newMessageAliases(for: message).union([presentationID])
     )
     upsertRows([pendingRow])
-    requestTimelineScroll(to: pendingId, anchor: .bottom)
-    let requestId = beginSendRequest(pendingId: pendingId)
+    requestTimelineScroll(to: presentationID, anchor: .bottom)
+    let requestId = beginSendRequest(pendingId: presentationID)
 
     sender.sendTextMessage(message, request: request) { [weak self] progress in
       Task { @MainActor in
-        guard let self, self.isSendRequestCurrent(pendingId: pendingId, requestId: requestId) else {
+        guard let self, self.isSendRequestCurrent(pendingId: presentationID, requestId: requestId) else {
           return
         }
-        self.updateDeliveryState(for: pendingId, deliveryState: .pending(progress: progress))
+        self.updateDeliveryState(for: presentationID, deliveryState: .pending(progress: progress))
       }
     } completion: { [weak self] result in
       Task { @MainActor in
-        guard let self, self.isSendRequestCurrent(pendingId: pendingId, requestId: requestId) else {
+        guard let self, self.isSendRequestCurrent(pendingId: presentationID, requestId: requestId) else {
           return
         }
-        self.finishSendRequest(pendingId: pendingId, requestId: requestId)
-        self.handleSendResult(result, pendingId: pendingId)
+        self.finishSendRequest(pendingId: presentationID, requestId: requestId)
+        self.handleSendResult(result, pendingId: presentationID)
       }
     }
   }
@@ -2095,39 +2396,36 @@ public final class ChatSessionViewModel: ObservableObject {
       let message = try outgoingMessageFactory.message(from: payload)
       cacheMessageContext([message])
       let pendingId = ChatMessageMapper.stableMessageId(for: message)
-      if let fingerprint = MessageMediaFingerprint(content: ChatMessageMapper.pendingRow(
-        id: pendingId,
-        conversationId: context.conversationId,
-        senderId: currentAccountProvider(),
-        payload: payload
-      ).content) {
-        pendingMediaFingerprints[pendingId] = fingerprint
+      var pendingRow = ChatMessageMapper.pendingRow(
+        id: pendingId, conversationId: context.conversationId,
+        senderId: currentAccountProvider(), payload: payload
+      )
+      if presentationOwnership.owner != nil {
+        pendingRow.sourceProvenance = .init(identity: ChatSDKMessageIdentity(message: message))
       }
-      upsertRows([
-        ChatMessageMapper.pendingRow(
-          id: pendingId,
-          conversationId: context.conversationId,
-          senderId: currentAccountProvider(),
-          payload: payload
-        ),
-      ])
-      requestTimelineScroll(to: pendingId, anchor: .bottom)
-      let requestId = beginSendRequest(pendingId: pendingId)
+      if presentationOwnership.owner != nil { pendingRow = applyingDisplayCaches(to: pendingRow) }
+      let presentationID = pendingRow.uiID
+      if let fingerprint = MessageMediaFingerprint(content: pendingRow.content) {
+        pendingMediaFingerprints[presentationID] = fingerprint
+      }
+      upsertRows([pendingRow])
+      requestTimelineScroll(to: presentationID, anchor: .bottom)
+      let requestId = beginSendRequest(pendingId: presentationID)
 
       sendPipeline.sendMessage(message, conversationId: context.conversationId, context: activeContext) { [weak self] progress in
         Task { @MainActor in
-          guard let self, self.isSendRequestCurrent(pendingId: pendingId, requestId: requestId) else {
+          guard let self, self.isSendRequestCurrent(pendingId: presentationID, requestId: requestId) else {
             return
           }
-          self.updateDeliveryState(for: pendingId, deliveryState: .pending(progress: progress))
+          self.updateDeliveryState(for: presentationID, deliveryState: .pending(progress: progress))
         }
       } completion: { [weak self] result in
         Task { @MainActor in
-          guard let self, self.isSendRequestCurrent(pendingId: pendingId, requestId: requestId) else {
+          guard let self, self.isSendRequestCurrent(pendingId: presentationID, requestId: requestId) else {
             return
           }
-          self.finishSendRequest(pendingId: pendingId, requestId: requestId)
-          self.handleSendResult(result, pendingId: pendingId)
+          self.finishSendRequest(pendingId: presentationID, requestId: requestId)
+          self.handleSendResult(result, pendingId: presentationID)
         }
       }
     } catch {
@@ -2175,22 +2473,29 @@ public final class ChatSessionViewModel: ObservableObject {
     presentOperations(for: row, selectedText: nil)
   }
 
+  private func makeOperationMenu(row: MessageRowState,
+                                 descriptors: [ChatOperationDescriptor]) -> OperationMenuState {
+    var menu = OperationMenuState(messageId: row.id, descriptors: descriptors)
+    menu.presentationMessageID = row.presentationIdentity
+    return menu
+  }
+
   private func presentOperations(for row: MessageRowState, selectedText: String?) {
     guard !row.isUnfinishedAIStream else {
       return
     }
-    let isOpeningOperationMenu = state.operationMenu?.messageId != row.id
+    let isOpeningOperationMenu = state.operationMenu?.uiMessageID != row.uiID
     var descriptors = ChatOperationPolicy.operationDescriptors(for: row, context: context, config: config)
     if selectedText != nil {
       descriptors = descriptors.filter { $0.operation == .copy }
     }
-    operationPluginItems[row.id] = nil
+    operationPluginItems[row.uiID] = nil
     if let pluginText = operationPluginText(for: row, selectedText: selectedText),
        let pluginItem = messageOperationPluginItem(
       serviceName: NEChatUIKitSwiftUIConstants.aiSearchPluginServiceName,
       text: pluginText
     ) {
-      operationPluginItems[row.id] = pluginItem
+      operationPluginItems[row.uiID] = pluginItem
       descriptors.append(
         ChatOperationDescriptor(
           operation: .plugin,
@@ -2206,20 +2511,29 @@ public final class ChatSessionViewModel: ObservableObject {
     }
     if isOpeningOperationMenu {
       dismissInputForOperationMenu()
-      establishedTextSelectionMessageIds.remove(row.id)
-      selectedMessageText[row.id] = nil
+      establishedTextSelectionMessageIds.remove(row.uiID)
+      selectedMessageText[row.uiID] = nil
       if selectedText == nil,
          isSelectableMessageText(row.content) {
         let fullText = copyText(for: row.content)
         if !fullText.isEmpty {
-          selectedMessageText[row.id] = (fullText, true)
+          selectedMessageText[row.uiID] = (fullText, true)
         }
       }
     }
-    state.operationMenu = OperationMenuState(messageId: row.id, descriptors: descriptors)
+    state.operationMenu = makeOperationMenu(
+      row: row,
+      descriptors: descriptors
+    )
   }
 
   public func performAIStreamAction(_ action: AIStreamAction, messageId: String) {
+    guard let id = legacyPresentationID(messageId) else { return }
+    performAIStreamAction(action, presentationID: id)
+  }
+
+  func performAIStreamAction(_ action: AIStreamAction, presentationID: String) {
+    let messageId = presentationID
     guard let row = row(id: messageId) else {
       state.toast = ChatToastState(
         message: NEChatUIKitSwiftUIBundle.localized("chat_message_not_found", value: "Message not found"),
@@ -2238,7 +2552,7 @@ public final class ChatSessionViewModel: ObservableObject {
     let requestId = UUID()
     aiStreamActionRequestIds[messageId] = requestId
     setAIStreamActionPhase(for: messageId, phase: action == .stop ? .stopping : .regenerating)
-    aiStreamActionPerformer.perform(action, messageId: messageId) { [weak self] result in
+    dispatchAIStreamAction(action, id: messageId) { [weak self] result in
       Task { @MainActor in
         guard let self = self,
               self.aiStreamActionRequestIds[messageId] == requestId,
@@ -2302,7 +2616,7 @@ public final class ChatSessionViewModel: ObservableObject {
 
   public func handleMessageTap(_ row: MessageRowState) {
     if state.multiSelect != nil {
-      toggleSelection(for: row.id)
+      toggleSelection(presentationID: row.uiID)
       return
     }
 
@@ -2465,6 +2779,7 @@ public final class ChatSessionViewModel: ObservableObject {
     guard let reply = messageRow.reply else {
       return nil
     }
+    if presentationOwnership.owner != nil { return findResolvedReplyRow(for: reply) }
     if let messageClientId = reply.messageClientId,
        let loaded = row(id: messageClientId) {
       return loaded
@@ -2476,12 +2791,31 @@ public final class ChatSessionViewModel: ObservableObject {
     return nil
   }
 
+  private func exactReplyMessage(for reply: MessageReplyState) -> V2NIMMessage? {
+    if let client = reply.messageClientId, !client.isEmpty,
+       let message = messageContextById[.sdk(.client(client))] { return message }
+    if let server = reply.messageServerId, !server.isEmpty, server != "0",
+       let message = messageContextById[.sdk(.server(server))] { return message }
+    return nil
+  }
+
   private func replyRow(from row: MessageRowState,
                         content: MessageContentState) -> MessageRowState {
     guard let reply = row.reply else {
       return row
     }
     var replyRow = row
+    if presentationOwnership.owner != nil {
+      replyRow.presentationIdentity = nil
+      replyRow.sourceProvenance = .init()
+      let loaded = findResolvedReplyRow(for: reply)
+      if let loaded {
+        replyRow.presentationIdentity = loaded.presentationIdentity
+        replyRow.sourceProvenance = loaded.sourceProvenance
+      } else if let message = exactReplyMessage(for: reply) {
+        replyRow.sourceProvenance = .init(identity: ChatSDKMessageIdentity(message: message))
+      }
+    }
     replyRow.id = reply.messageClientId ?? reply.messageServerId ?? row.id
     replyRow.serverId = reply.messageServerId
     replyRow.senderId = reply.senderId
@@ -2541,7 +2875,7 @@ public final class ChatSessionViewModel: ObservableObject {
 
   public func handleAvatarTap(_ row: MessageRowState) {
     guard state.multiSelect == nil else {
-      toggleSelection(for: row.id)
+      toggleSelection(presentationID: row.uiID)
       return
     }
 
@@ -2560,7 +2894,7 @@ public final class ChatSessionViewModel: ObservableObject {
   }
 
   public func refreshContactDisplayAfterUserProfileReturnIfNeeded(_ route: NEChatSwiftUIRoute) {
-    guard case let .userProfile(request) = route else {
+    guard acceptsPresentationCallbacks, case let .userProfile(request) = route else {
       return
     }
     let accountId = request.accountId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2579,6 +2913,7 @@ public final class ChatSessionViewModel: ObservableObject {
     ) { [weak self] user, _ in
       Task { @MainActor in
         guard let self,
+              self.acceptsPresentationCallbacks,
               self.forcedContactDisplayGenerationByAccountId[accountId] == generation,
               let user else {
           return
@@ -2604,7 +2939,7 @@ public final class ChatSessionViewModel: ObservableObject {
   }
 
   public func dismissOperations() {
-    if let messageId = state.operationMenu?.messageId {
+    if let messageId = state.operationMenu?.uiMessageID {
       selectedMessageText[messageId] = nil
       establishedTextSelectionMessageIds.remove(messageId)
     }
@@ -2615,13 +2950,20 @@ public final class ChatSessionViewModel: ObservableObject {
   public func updateTextSelection(_ selectedText: String?,
                                   isFullSelection: Bool,
                                   for messageId: String) {
+    guard let id = legacyPresentationID(messageId) else { return }
+    updateTextSelection(selectedText, isFullSelection: isFullSelection, forPresentationID: id)
+  }
+
+  func updateTextSelection(_ selectedText: String?,
+                           isFullSelection: Bool,
+                           forPresentationID messageId: String) {
     if let selectedText, !selectedText.isEmpty {
       let previousSelection = selectedMessageText[messageId]
       let didSelectionChange = previousSelection?.text != selectedText ||
         previousSelection?.isFullSelection != isFullSelection
       selectedMessageText[messageId] = (selectedText, isFullSelection)
       establishedTextSelectionMessageIds.insert(messageId)
-      if state.operationMenu?.messageId == messageId,
+      if state.operationMenu?.uiMessageID == messageId,
          didSelectionChange,
          let row = row(id: messageId) {
         presentOperations(
@@ -2630,20 +2972,27 @@ public final class ChatSessionViewModel: ObservableObject {
         )
       }
     } else {
-      if state.operationMenu?.messageId == messageId,
+      if state.operationMenu?.uiMessageID == messageId,
          selectedMessageText[messageId] != nil,
          !establishedTextSelectionMessageIds.contains(messageId) {
         return
       }
       selectedMessageText[messageId] = nil
       establishedTextSelectionMessageIds.remove(messageId)
-      if state.operationMenu?.messageId == messageId {
+      if state.operationMenu?.uiMessageID == messageId {
         dismissOperations()
       }
     }
   }
 
   public func performOperation(_ operation: MessageOperation, messageId: String) {
+    guard let id = legacyPresentationID(messageId) else { return }
+    performOperation(operation, presentationID: id)
+  }
+
+  func performOperation(_ operation: MessageOperation, presentationID: String) {
+    let messageId = presentationID
+    guard acceptsPresentationCallbacks else { return }
     let pluginItem = operation == .plugin ? operationPluginItems[messageId] : nil
     let selectedText = selectedMessageText[messageId]?.text
     dismissOperations()
@@ -2674,13 +3023,13 @@ public final class ChatSessionViewModel: ObservableObject {
     case .copy:
       copyMessage(row, selectedText: selectedText)
     case .delete:
-      state.pendingConfirmation = .deleteMessage(messageId: messageId)
+      installPendingConfirmation(.deleteMessage(messageId: row.id), targetIDs: [row.uiID], targetRows: [row])
     case .revoke:
-      state.pendingConfirmation = .revokeMessage(messageId: messageId)
+      installPendingConfirmation(.revokeMessage(messageId: row.id), targetIDs: [row.uiID], targetRows: [row])
     case .reply:
       replyToMessage(row)
     case .forward:
-      requestForward(messageIds: [messageId], merged: false)
+      requestForward(presentationIDs: [messageId], merged: false)
     case .collect:
       collectMessage(row)
     case .pin:
@@ -2690,7 +3039,7 @@ public final class ChatSessionViewModel: ObservableObject {
     case .untop:
       untopMessage(id: messageId)
     case .readReceipt:
-      openReadReceipt(messageId: messageId)
+      openReadReceipt(presentationID: messageId)
     case .selectText:
       openSelectableText(row)
     case .multiSelect:
@@ -2743,7 +3092,7 @@ public final class ChatSessionViewModel: ObservableObject {
 
   private func isOperationCurrentlyAllowed(_ operation: MessageOperation,
                                            for row: MessageRowState) -> Bool {
-    ChatOperationPolicy
+    return ChatOperationPolicy
       .operationDescriptors(for: row, context: context, config: config)
       .contains { descriptor in
         descriptor.operation == operation && descriptor.isEnabled
@@ -2800,12 +3149,14 @@ public final class ChatSessionViewModel: ObservableObject {
     guard state.input.isEnabled else {
       return
     }
-    state.input.reply = ChatReplyState(
+    var reply = ChatReplyState(
       id: row.id,
       serverId: row.serverId,
       preview: ChatMessageMapper.referencePreviewText(for: row.content),
       senderName: row.senderName ?? row.senderId
     )
+    reply.presentationMessageID = row.presentationIdentity
+    state.input.reply = reply
     state.input.mode = .text
     insertMentionForTeamReplyIfNeeded(row)
     state.input.focusRevision &+= 1
@@ -2828,7 +3179,7 @@ public final class ChatSessionViewModel: ObservableObject {
     ) { [weak self] infos, _ in
       Task { @MainActor in
         guard let self,
-              self.state.input.reply?.id == row.id else { return }
+              self.state.input.reply?.uiID == row.uiID else { return }
         self.insertMention(ChatMentionTargetState(
           accountId: senderId,
           displayName: infos.first?.displayName ?? senderId
@@ -2916,17 +3267,47 @@ public final class ChatSessionViewModel: ObservableObject {
           row.readReceipt?.unreadCount ?? 0 > 0 else {
       return
     }
-    openReadReceipt(messageId: row.id)
+    openReadReceipt(presentationID: row.uiID)
   }
 
   public func openReadReceipt(messageId: String) {
+    guard let id = legacyPresentationID(messageId) else { return }
+    openReadReceipt(presentationID: id)
+  }
+
+  func openReadReceipt(presentationID: String) {
     guard guardRuntimeAllowsNetworkOperation() else {
       return
     }
-    state.route = ChatRouteState(
+    let messageId: String
+    let source: ChatReadReceiptPresentationSource?
+    if let owner = presentationOwnership.owner {
+      guard presentationOwnership.phase == .owned,
+            let row = presentationRow(id: presentationID), exactMessageContext(for: row) != nil else {
+        showOperationUnavailableToast()
+        return
+      }
+      messageId = row.id
+      source = .init(owner: owner, timelineGeneration: state.timelinePresentationGeneration,
+                     presentationID: presentationID)
+    } else {
+      messageId = presentationID
+      source = nil
+    }
+    var route = ChatRouteState(
       currentRoute: .readReceipt(messageId: messageId, conversationId: context.conversationId),
       handlingState: .queued
     )
+    route.readReceiptPresentationSource = source
+    state.route = route
+  }
+
+  func readReceiptMessage(for source: ChatReadReceiptPresentationSource) -> V2NIMMessage? {
+    guard presentationOwnership.phase == .owned, presentationOwnership.owner == source.owner,
+          state.timelinePresentationGeneration == source.timelineGeneration,
+          state.route.readReceiptPresentationSource == source,
+          let row = presentationRow(id: source.presentationID) else { return nil }
+    return exactMessageContext(for: row)
   }
 
   public func canCopyUtilityMessage(_ row: MessageRowState) -> Bool {
@@ -2958,7 +3339,7 @@ public final class ChatSessionViewModel: ObservableObject {
         message: NEChatUIKitSwiftUIBundle.localized("editable_time_expired", value: "Time Out"),
         style: .warning
       )
-      updateReeditState(for: row.id, expired: true)
+      updateReeditState(for: row.uiID, expired: true)
       return
     }
 
@@ -2980,33 +3361,147 @@ public final class ChatSessionViewModel: ObservableObject {
   }
 
   public func confirmPendingAction() {
-    guard let pending = state.pendingConfirmation else {
+    if let source = state.pendingActionPresentation {
+      confirmPendingAction(token: source.token)
       return
     }
-    state.pendingConfirmation = nil
-
-    switch pending {
-    case let .deleteMessage(messageId):
-      deleteMessage(id: messageId)
-    case let .revokeMessage(messageId):
-      revokeMessage(id: messageId)
-    case let .deleteSelected(messageIds):
-      deleteSelectedMessages(ids: messageIds)
-      clearSelection()
-    case let .forwardSelected(messageIds, invalidMessageIds, merged, depth):
-      removeSelectedRows(ids: Set(invalidMessageIds))
-      guard !messageIds.isEmpty else {
-        return
-      }
-      requestForward(messageIds: messageIds, merged: merged, depth: depth)
-    }
+    guard let pending = state.pendingConfirmation else { return }
+    var next = state
+    next.pendingConfirmation = nil
+    next.legacyPendingPresentationTargets = nil
+    state = next
+    executePendingAction(pending, targetIDs: nil, invalidTargetIDs: nil)
   }
 
   public func dismissPendingAction() {
-    state.pendingConfirmation = nil
+    if let source = state.pendingActionPresentation {
+      dismissPendingAction(token: source.token)
+    } else {
+      var next = state
+      next.pendingConfirmation = nil
+      next.legacyPendingPresentationTargets = nil
+      state = next
+    }
+  }
+
+  private func installPendingConfirmation(_ pending: ChatPendingConfirmation,
+                                           targetIDs: [String], invalidTargetIDs: [String] = [],
+                                           targetRows: [MessageRowState], invalidRows: [MessageRowState] = []) {
+    guard let owner = presentationOwnership.owner else {
+      var next = state
+      next.pendingConfirmation = pending
+      next.legacyPendingPresentationTargets = .init(expected: pending, targetRows: targetRows,
+                                                   invalidRows: invalidRows, allRows: next.rows)
+      state = next
+      return
+    }
+    guard presentationOwnership.phase == .owned else { return }
+    var next = state
+    next.pendingConfirmation = pending
+    next.legacyPendingPresentationTargets = nil
+    next.pendingActionPresentation = ChatPendingActionPresentation(
+      owner: owner, timelineGeneration: next.timelinePresentationGeneration,
+      expected: pending, targetIDs: targetIDs, invalidTargetIDs: invalidTargetIDs
+    )
+    state = next
+  }
+
+  func confirmPendingAction(token: UUID) {
+    guard let source = state.pendingActionPresentation,
+          source.token == token, state.pendingConfirmation == source.expected,
+          pendingActionSourceIsLive(source) else { return }
+    var next = state
+    next.pendingConfirmation = nil
+    next.pendingActionPresentation = nil
+    next.legacyPendingPresentationTargets = nil
+    state = next
+    // Notification delivery may synchronously end this owner or replace its
+    // message window. Recheck this accepted immutable source before effects.
+    guard pendingActionSourceIsLive(source), exactPendingTargetsAreComplete(source) else { return }
+    executeOwnedPendingAction(source)
+  }
+
+  func dismissPendingAction(token: UUID) {
+    guard let source = state.pendingActionPresentation,
+          source.token == token, state.pendingConfirmation == source.expected,
+          pendingActionSourceIsLive(source) else { return }
+    var next = state
+    next.pendingConfirmation = nil
+    next.pendingActionPresentation = nil
+    next.legacyPendingPresentationTargets = nil
+    state = next
+  }
+
+  private func pendingActionSourceIsLive(_ source: ChatPendingActionPresentation) -> Bool {
+    presentationOwnership.phase == .owned && presentationOwnership.owner == source.owner &&
+      state.timelinePresentationGeneration == source.timelineGeneration
+  }
+
+  private func exactPendingTargetsAreComplete(_ source: ChatPendingActionPresentation) -> Bool {
+    guard (source.targetIDs + source.invalidTargetIDs).allSatisfy({ presentationRow(id: $0) != nil }) else { return false }
+    func groupIsComplete(_ businessIDs: [String], exactIDs: [String]) -> Bool {
+      guard !businessIDs.isEmpty else { return exactIDs.isEmpty }
+      let exactRows = exactIDs.compactMap { presentationRow(id: $0) }
+      // Validate every original associated value against the already-bound
+      // exact group. Never resolve an absent member through the legacy cache.
+      return !exactRows.isEmpty && businessIDs.allSatisfy { id in
+        exactRows.contains { $0.id == id || $0.uiID == id }
+      }
+    }
+    switch source.expected {
+    case .deleteMessage, .revokeMessage:
+      return source.targetIDs.count == 1 && source.invalidTargetIDs.isEmpty
+    case let .deleteSelected(ids):
+      return !ids.isEmpty && groupIsComplete(ids, exactIDs: source.targetIDs) && source.invalidTargetIDs.isEmpty
+    case let .forwardSelected(ids, invalidIDs, _, _):
+      return (!ids.isEmpty || !invalidIDs.isEmpty) &&
+        groupIsComplete(ids, exactIDs: source.targetIDs) &&
+        groupIsComplete(invalidIDs, exactIDs: source.invalidTargetIDs)
+    }
+  }
+
+  private func executeOwnedPendingAction(_ source: ChatPendingActionPresentation) {
+    switch source.expected {
+    case .deleteMessage:
+      deleteMessage(id: source.targetIDs[0])
+    case .revokeMessage:
+      revokeMessage(id: source.targetIDs[0])
+    case .deleteSelected:
+      deleteSelectedMessages(ids: source.targetIDs)
+      clearSelection()
+    case let .forwardSelected(_, _, merged, depth):
+      removeSelectedRows(ids: Set(source.invalidTargetIDs))
+      guard !source.targetIDs.isEmpty else { return }
+      requestForward(presentationIDs: source.targetIDs, merged: merged, depth: depth)
+    }
+  }
+
+  private func executePendingAction(_ pending: ChatPendingConfirmation,
+                                     targetIDs: [String]?, invalidTargetIDs: [String]?) {
+    switch pending {
+    case let .deleteMessage(messageId):
+      deleteMessage(id: targetIDs?.first ?? messageId)
+    case let .revokeMessage(messageId):
+      revokeMessage(id: targetIDs?.first ?? messageId)
+    case let .deleteSelected(messageIds):
+      deleteSelectedMessages(ids: targetIDs ?? messageIds)
+      clearSelection()
+    case let .forwardSelected(messageIds, invalidMessageIds, merged, depth):
+      removeSelectedRows(ids: Set(invalidTargetIDs ?? invalidMessageIds))
+      let ids = targetIDs ?? messageIds
+      guard !ids.isEmpty else { return }
+      if targetIDs != nil { requestForward(presentationIDs: ids, merged: merged, depth: depth) }
+      else { requestForward(messageIds: ids, merged: merged, depth: depth) }
+    }
   }
 
   public func toggleSelection(for id: String) {
+    guard let id = legacyPresentationID(id) else { return }
+    toggleSelection(presentationID: id)
+  }
+
+  func toggleSelection(presentationID: String) {
+    let id = presentationID
     guard let row = row(id: id),
           !isRevoked(row.content),
           !row.isUnfinishedAIStream else {
@@ -3019,7 +3514,7 @@ public final class ChatSessionViewModel: ObservableObject {
     _ = state.multiSelect?.selection.toggle(id)
     state.rows = state.rows.map { row in
       var next = row
-      next.isSelected = state.multiSelect?.selection.ids.contains(row.id) ?? false
+      next.isSelected = state.multiSelect?.selection.ids.contains(row.uiID) ?? false
       return next
     }
   }
@@ -3046,22 +3541,23 @@ public final class ChatSessionViewModel: ObservableObject {
       return
     }
     let rows = forwardableSelectedRows(selectedRows, merged: merged)
-    let invalidIds = Set(selectedRows.map(\.id)).subtracting(rows.map(\.id))
-    let ids = rows.map(\.id)
+    let invalidIds = Set(selectedRows.map(\.uiID)).subtracting(rows.map(\.uiID))
+    let ids = rows.map(\.uiID)
     let depth = mergedForwardDepth(for: rows, merged: merged)
     guard invalidIds.isEmpty else {
-      state.pendingConfirmation = .forwardSelected(
-        messageIds: ids,
-        invalidMessageIds: Array(invalidIds),
+      installPendingConfirmation(.forwardSelected(
+        messageIds: rows.map(\.id),
+        invalidMessageIds: selectedRows.filter { invalidIds.contains($0.uiID) }.map(\.id),
         merged: merged,
         depth: depth
-      )
+      ), targetIDs: ids, invalidTargetIDs: Array(invalidIds), targetRows: rows,
+      invalidRows: selectedRows.filter { invalidIds.contains($0.uiID) })
       return
     }
     guard !rows.isEmpty else {
       return
     }
-    requestForward(messageIds: ids, merged: merged, depth: depth)
+    requestForward(presentationIDs: ids, merged: merged, depth: depth)
   }
 
   public func requestSelectedDelete() {
@@ -3083,7 +3579,8 @@ public final class ChatSessionViewModel: ObservableObject {
       )
       return
     }
-    state.pendingConfirmation = .deleteSelected(messageIds: ids)
+    installPendingConfirmation(.deleteSelected(messageIds: ids.compactMap { row(id: $0)?.id }),
+                               targetIDs: ids, targetRows: selectedRows())
   }
 
   public func clearSelection() {
@@ -3097,7 +3594,7 @@ public final class ChatSessionViewModel: ObservableObject {
     }
     if shouldRestoreMultiSelectJumpIndicator,
        let firstMessageId = pendingNewMessageIds.first?.primaryId ?? state.rows.last?.id {
-      setNewMessageIndicator(NewMessageIndicatorState(
+      setNewMessageIndicator(makeNewMessageIndicator(
         count: pendingNewMessageIds.count,
         firstMessageId: firstMessageId,
         requiresLatestReload: state.newMessageIndicator?.requiresLatestReload == true
@@ -3122,7 +3619,7 @@ public final class ChatSessionViewModel: ObservableObject {
     }
 
     let messagesToMark = pendingNewMessagesFromLoadedRows()
-    if let lastId = state.rows.last?.id {
+    if let lastId = state.rows.last?.uiID {
       NEChatSwiftUILogger.log(
         "chatAction jumpDown branch=loadedLatest request id=\(lastId) pendingMark=\(messagesToMark.count)"
       )
@@ -3133,7 +3630,7 @@ public final class ChatSessionViewModel: ObservableObject {
       )
       setNewMessageIndicator(nil)
       clearPendingNewMessageIds()
-    } else if let messageId = state.newMessageIndicator?.firstMessageId {
+    } else if let messageId = state.newMessageIndicator?.firstPresentationID ?? state.newMessageIndicator?.firstMessageId {
       NEChatSwiftUILogger.log(
         "chatAction jumpDown branch=indicatorFirst request id=\(messageId) pendingMark=\(messagesToMark.count)"
       )
@@ -3154,13 +3651,31 @@ public final class ChatSessionViewModel: ObservableObject {
   }
 
   public func updateVisibleTimelineAnchor(_ messageId: String?) {
+    updateVisiblePresentationAnchor(messageId.flatMap(legacyPresentationID))
+  }
+
+  func updateVisiblePresentationAnchor(_ messageId: String?) {
     visibleTimelineAnchorId = messageId
+    if presentationOwnership.owner != nil {
+      var next = state
+      next.visibleMessageAnchorId = messageId.flatMap { row(id: $0)?.id }
+      next.visiblePresentationAnchorID = messageId
+      state = next
+    }
     if let stableId = firstExistingRowId(matching: [messageId]) {
       lastStableVisibleTimelineAnchorId = stableId
     }
   }
 
   public func updateVisibleTimelineRows(_ messageIds: Set<String>) {
+    if presentationOwnership.owner == nil {
+      updateVisiblePresentationRows(messageIds)
+    } else {
+      updateVisiblePresentationRows(Set(state.rows.filter { messageIds.contains($0.id) || $0.serverId.map(messageIds.contains) == true }.map(\.uiID)))
+    }
+  }
+
+  func updateVisiblePresentationRows(_ messageIds: Set<String>) {
     guard isPageVisible,
           isApplicationActiveProvider(),
           !messageIds.isEmpty else {
@@ -3191,8 +3706,11 @@ public final class ChatSessionViewModel: ObservableObject {
     // UIKit reports reads for what was actually viewed. Do not mark the
     // complete loaded page as read merely because it was fetched from history.
     let messageIdsToSync = shouldSyncAfterPageActivation ? messageIds : newlyVisibleMessageIds
-    let visibleMessages = state.rows
-      .filter { !self.messageIds(for: $0).isDisjoint(with: messageIdsToSync) }
+    let newlyVisibleRows = state.rows
+      .filter { presentationOwnership.owner != nil
+        ? messageIdsToSync.contains($0.uiID)
+        : !self.messageIds(for: $0).isDisjoint(with: messageIdsToSync) }
+    let visibleMessages = newlyVisibleRows
       .compactMap { messageContextMessage(for: $0) }
     if !visibleMessages.isEmpty {
       // UIKit clears the conversation unread count whenever the current chat has
@@ -3231,7 +3749,8 @@ public final class ChatSessionViewModel: ObservableObject {
   public func setPageVisible(_ visible: Bool) {
     let visible = visible &&
       isApplicationActiveProvider() &&
-      nativeBoundaryPresentationLifecycle == nil
+      nativeBoundaryPresentationLifecycle == nil &&
+      presentationOwnership.permitsVisibility
     let wasPageVisible = isPageVisible
     if wasPageVisible != visible {
       pageVisibilityGeneration = UUID()
@@ -3323,7 +3842,7 @@ public final class ChatSessionViewModel: ObservableObject {
   @discardableResult
   public func consumeTimelineScrollTarget(id: String? = nil) -> Bool {
     NEChatSwiftUILogger.log(
-      "chatAction scrollConsume request id=\(id ?? "nil") current=\(state.timelineScrollTarget?.id ?? "nil") reason=\(state.timelineScrollTarget?.reason.rawValue ?? "nil") messageId=\(state.timelineScrollTarget?.messageId ?? "nil") rows=\(state.rows.count) bottomVisible=\(isTimelineBottomVisible) indicator=\(state.newMessageIndicator?.count.description ?? "nil")"
+      "chatAction scrollConsume request id=\(id ?? "nil") current=\(state.timelineScrollTarget?.id ?? "nil") reason=\(state.timelineScrollTarget?.reason.rawValue ?? "nil") messageId=\(state.timelineScrollTarget?.uiMessageID ?? "nil") rows=\(state.rows.count) bottomVisible=\(isTimelineBottomVisible) indicator=\(state.newMessageIndicator?.count.description ?? "nil")"
     )
     if let id,
        state.timelineScrollTarget?.id != id {
@@ -3415,11 +3934,13 @@ public final class ChatSessionViewModel: ObservableObject {
   }
 
   public func openRoute(_ route: NEChatSwiftUIRoute) {
+    guard acceptsPresentationCallbacks else { return }
     captureTimelinePositionBeforeRoute()
     state.route = ChatRouteState(currentRoute: route, handlingState: .queued)
   }
 
   public func clearRoute() {
+    guard acceptsPresentationCallbacks else { return }
     state.route = ChatRouteState()
     state.forwardSheet = nil
     forwardSourceMessagesByRequestKey.removeAll()
@@ -3510,9 +4031,24 @@ public final class ChatSessionViewModel: ObservableObject {
     }
     state.rows = state.rows.map { row in
       var next = row
-      next.isSelected = state.multiSelect?.selection.ids.contains(row.id) ?? false
+      next.isSelected = state.multiSelect?.selection.ids.contains(row.uiID) ?? false
       return next
     }
+  }
+
+  private func requestForward(presentationIDs: [String], merged: Bool, depth: Int = 0) {
+    guard presentationOwnership.owner != nil else {
+      requestForward(messageIds: presentationIDs, merged: merged, depth: depth)
+      return
+    }
+    let rows = presentationIDs.compactMap { presentationRow(id: $0) }
+    let messages = rows.compactMap { exactMessageContext(for: $0) }
+    guard rows.count == presentationIDs.count, messages.count == presentationIDs.count else {
+      showOperationUnavailableToast()
+      return
+    }
+    requestForward(messageIds: rows.map(\.id), merged: merged, depth: depth,
+                   sourceMessages: messages)
   }
 
   private func requestForward(messageIds: [String], merged: Bool, depth: Int = 0) {
@@ -3562,6 +4098,9 @@ public final class ChatSessionViewModel: ObservableObject {
     forwardRequestGeneration += 1
     let generation = forwardRequestGeneration
     state.route.handlingState = .handling
+    // 转发选择/留言是覆盖层，不是 pushed route；Swift 在弹层出现前会收起
+    // 聊天输入键盘（`endEditing`），否则覆盖层首次点输入框会被聊天框抢焦点。
+    dismissInputKeyboard()
     handler.selectForwardTargets(request) { [weak self] result in
       Task { @MainActor in
         guard let self = self, self.forwardRequestGeneration == generation else {
@@ -3703,7 +4242,7 @@ public final class ChatSessionViewModel: ObservableObject {
 
   private func selectedRows() -> [MessageRowState] {
     let ids = state.multiSelect?.selection.ids ?? []
-    return state.rows.filter { ids.contains($0.id) || ids.contains($0.serverId ?? "") }
+    return state.rows.filter { ids.contains($0.uiID) || (presentationOwnership.owner == nil && ids.contains($0.serverId ?? "")) }
   }
 
   private func forwardableSelectedRows(_ rows: [MessageRowState], merged: Bool) -> [MessageRowState] {
@@ -3766,7 +4305,7 @@ public final class ChatSessionViewModel: ObservableObject {
     }
     state.rows = state.rows.map { row in
       var next = row
-      next.isSelected = state.multiSelect?.selection.ids.contains(row.id) ?? false
+      next.isSelected = state.multiSelect?.selection.ids.contains(row.uiID) ?? false
       return next
     }
   }
@@ -3780,51 +4319,61 @@ public final class ChatSessionViewModel: ObservableObject {
       NEChatEvent(
         sendMessage: { [weak self] message in
           Task { @MainActor in
+            guard self?.acceptsPresentationCallbacks == true else { return }
             self?.handleSentMessageState(message)
           }
         },
         sendMessageFailed: { [weak self] message, error in
           Task { @MainActor in
+            guard self?.acceptsPresentationCallbacks == true else { return }
             self?.handleSendFailure(message, error: error)
           }
         },
         receiveMessages: { [weak self] messages in
           Task { @MainActor in
+            guard self?.acceptsPresentationCallbacks == true else { return }
             self?.handleReceivedMessages(messages)
           }
         },
         receiveP2PMessageReadReceipts: { [weak self] receipts in
           Task { @MainActor in
+            guard self?.acceptsPresentationCallbacks == true else { return }
             self?.handleP2PReadReceipts(receipts)
           }
         },
         receiveTeamMessageReadReceipts: { [weak self] receipts in
           Task { @MainActor in
+            guard self?.acceptsPresentationCallbacks == true else { return }
             self?.handleTeamReadReceipts(receipts)
           }
         },
         messageRevokeNotifications: { [weak self] notifications in
           Task { @MainActor in
+            guard self?.acceptsPresentationCallbacks == true else { return }
             self?.handleRevokeNotifications(notifications)
           }
         },
         messagePinNotification: { [weak self] notification in
           Task { @MainActor in
+            guard self?.acceptsPresentationCallbacks == true else { return }
             self?.handlePinNotification(notification)
           }
         },
         messageDeletedNotifications: { [weak self] notifications in
           Task { @MainActor in
+            guard self?.acceptsPresentationCallbacks == true else { return }
             self?.handleDeletedMessages(notifications)
           }
         },
         clearHistoryNotifications: { [weak self] notifications in
           Task { @MainActor in
+            guard self?.acceptsPresentationCallbacks == true else { return }
             self?.handleClearHistoryNotifications(notifications)
           }
         },
         receiveMessagesModified: { [weak self] messages in
           Task { @MainActor in
+            guard self?.acceptsPresentationCallbacks == true else { return }
             self?.handleModifiedMessages(messages)
           }
         }
@@ -3836,36 +4385,43 @@ public final class ChatSessionViewModel: ObservableObject {
       NEIMKitClientEvent(
         dataSync: { [weak self] type, syncState, error in
           Task { @MainActor in
+            guard self?.acceptsPresentationCallbacks == true else { return }
             self?.handleDataSync(type: type, syncState: syncState, error: error)
           }
         },
         connectStatus: { [weak self] status in
           Task { @MainActor in
+            guard self?.acceptsPresentationCallbacks == true else { return }
             self?.handleConnectStatus(status)
           }
         },
         connectFailed: { [weak self] error in
           Task { @MainActor in
+            guard self?.acceptsPresentationCallbacks == true else { return }
             self?.handleConnectFailed(error)
           }
         },
         disconnected: { [weak self] error in
           Task { @MainActor in
+            guard self?.acceptsPresentationCallbacks == true else { return }
             self?.handleDisconnected(error)
           }
         },
         loginStatus: { [weak self] status in
           Task { @MainActor in
+            guard self?.acceptsPresentationCallbacks == true else { return }
             self?.handleLoginStatus(status)
           }
         },
         loginFailed: { [weak self] error in
           Task { @MainActor in
+            guard self?.acceptsPresentationCallbacks == true else { return }
             self?.handleLoginFailed(error)
           }
         },
         kickedOffline: { [weak self] detail in
           Task { @MainActor in
+            guard self?.acceptsPresentationCallbacks == true else { return }
             self?.handleKickedOffline(detail)
           }
         }
@@ -3877,6 +4433,7 @@ public final class ChatSessionViewModel: ObservableObject {
       reachabilityManager.listenerQueue = .main
       reachabilityManager.listener = { [weak self] status in
         Task { @MainActor in
+          guard self?.acceptsPresentationCallbacks == true else { return }
           self?.handleSystemReachability(status)
         }
       }
@@ -3891,6 +4448,7 @@ public final class ChatSessionViewModel: ObservableObject {
       .publisher(for: .neChatMediaPlaybackShouldStop)
       .sink { [weak self] _ in
         Task { @MainActor in
+          guard self?.acceptsPresentationCallbacks == true else { return }
           self?.stopActiveMedia()
         }
       }
@@ -3902,6 +4460,7 @@ public final class ChatSessionViewModel: ObservableObject {
       .publisher(for: Notification.Name("kCallKitShowNoti"))
       .sink { [weak self] _ in
         Task { @MainActor in
+          guard self?.acceptsPresentationCallbacks == true else { return }
           self?.stopActiveMedia()
         }
       }
@@ -3912,6 +4471,7 @@ public final class ChatSessionViewModel: ObservableObject {
     if IMKitConfigCenter.shared.enableAIUser {
       let aiUserToken = NEAIUserManager.shared.addAIUserChangeHandler { [weak self] _ in
         Task { @MainActor in
+          guard self?.acceptsPresentationCallbacks == true else { return }
           self?.refreshMoreActions()
           self?.refreshCachedContactDisplayInfos()
           self?.refreshTeamMemberDisplayInfosIfNeeded()
@@ -3921,19 +4481,11 @@ public final class ChatSessionViewModel: ObservableObject {
       listenerBinder.bind(aiUserToken)
     }
 
-    let aiModelToken = aiRepo.addAIModelCallEventListener(
-      NEAIModelCallEvent(proxyModelCall: { [weak self] result in
-        Task { @MainActor in
-          self?.handleInputTranslationResult(result)
-        }
-      })
-    )
-    listenerBinder.bind(aiModelToken)
-
     let contactToken = ContactRepo.shared.addContactEventListener(
       NEContactEvent(
         userProfileChanged: { [weak self] users in
           Task { @MainActor in
+            guard self?.acceptsPresentationCallbacks == true else { return }
             let displayUsers = users.map { NEUserWithFriend(user: $0) }
             self?.mergeContactDisplayInfos(displayUsers)
             self?.handleContactDisplayChanged(users.compactMap(\.accountId), updatedUsers: displayUsers)
@@ -3941,6 +4493,7 @@ public final class ChatSessionViewModel: ObservableObject {
         },
         friendAdded: { [weak self] friend in
           Task { @MainActor in
+            guard self?.acceptsPresentationCallbacks == true else { return }
             guard let accountId = friend.accountId else {
               return
             }
@@ -3952,12 +4505,14 @@ public final class ChatSessionViewModel: ObservableObject {
         },
         friendDeleted: { [weak self] accountId, _ in
           Task { @MainActor in
+            guard self?.acceptsPresentationCallbacks == true else { return }
             self?.contactDisplayInfoByAccountId.removeValue(forKey: accountId)
             self?.handleContactDisplayChanged([accountId])
           }
         },
         friendInfoChanged: { [weak self] friend in
           Task { @MainActor in
+            guard self?.acceptsPresentationCallbacks == true else { return }
             let displayUser = NEUserWithFriend(friend: friend)
             self?.mergeContactDisplayInfos([displayUser])
             self?.handleContactDisplayChanged(
@@ -3968,6 +4523,7 @@ public final class ChatSessionViewModel: ObservableObject {
         },
         contactChanged: { [weak self] changeType, contacts in
           Task { @MainActor in
+            guard self?.acceptsPresentationCallbacks == true else { return }
             let displayContacts = Self.contactDisplayInfos(from: contacts, changeType: changeType)
             let accountIds = displayContacts.compactMap { $0.user?.accountId ?? $0.friend?.accountId }
             self?.mergeContactDisplayInfos(displayContacts)
@@ -3985,6 +4541,7 @@ public final class ChatSessionViewModel: ObservableObject {
           return
         }
         Task { @MainActor in
+          guard self?.acceptsPresentationCallbacks == true else { return }
           self?.mergeContactDisplayInfos([user])
         }
       }
@@ -3994,6 +4551,7 @@ public final class ChatSessionViewModel: ObservableObject {
 
     let friendCacheToken = NEFriendUserCache.shared.addFriendCacheInitListener { [weak self] in
       Task { @MainActor in
+        guard self?.acceptsPresentationCallbacks == true else { return }
         self?.handleFriendCacheInitialized()
       }
     }
@@ -4007,36 +4565,43 @@ public final class ChatSessionViewModel: ObservableObject {
         NETeamEvent(
           teamDismissed: { [weak self] team in
             Task { @MainActor in
+              guard self?.acceptsPresentationCallbacks == true else { return }
               self?.handleTeamDismissed(team)
             }
           },
           teamLeft: { [weak self] team, isKicked in
             Task { @MainActor in
+              guard self?.acceptsPresentationCallbacks == true else { return }
               self?.handleTeamLeft(team, isKicked: isKicked)
             }
           },
           teamInfoUpdated: { [weak self] team in
             Task { @MainActor in
+              guard self?.acceptsPresentationCallbacks == true else { return }
               self?.handleTeamInfoUpdated(team)
             }
           },
           teamMemberJoined: { [weak self] members in
             Task { @MainActor in
+              guard self?.acceptsPresentationCallbacks == true else { return }
               self?.handleTeamMembersJoined(members)
             }
           },
           teamMemberKicked: { [weak self] _, members in
             Task { @MainActor in
+              guard self?.acceptsPresentationCallbacks == true else { return }
               self?.handleTeamMembershipChanged(members)
             }
           },
           teamMemberLeft: { [weak self] members in
             Task { @MainActor in
+              guard self?.acceptsPresentationCallbacks == true else { return }
               self?.handleTeamMembershipChanged(members)
             }
           },
           teamMemberInfoUpdated: { [weak self] members in
             Task { @MainActor in
+              guard self?.acceptsPresentationCallbacks == true else { return }
               self?.handleTeamMemberInfoUpdated(members)
             }
           }
@@ -4053,6 +4618,7 @@ public final class ChatSessionViewModel: ObservableObject {
             return
           }
           Task { @MainActor in
+            guard self?.acceptsPresentationCallbacks == true else { return }
             self?.handleLocalTeamLifecycleExitStarted(teamId: teamId)
           }
         }
@@ -4068,6 +4634,7 @@ public final class ChatSessionViewModel: ObservableObject {
             return
           }
           Task { @MainActor in
+            guard self?.acceptsPresentationCallbacks == true else { return }
             self?.handleLocalTeamLifecycleExitFailed(teamId: teamId)
           }
         }
@@ -4084,6 +4651,7 @@ public final class ChatSessionViewModel: ObservableObject {
             return
           }
           Task { @MainActor in
+            guard self?.acceptsPresentationCallbacks == true else { return }
             self?.handleLocalTeamLifecycleExit(teamId: teamId)
           }
         }
@@ -4097,16 +4665,19 @@ public final class ChatSessionViewModel: ObservableObject {
         NETopicEvent(
           topicAdded: { [weak self] topic in
             Task { @MainActor in
+              guard self?.acceptsPresentationCallbacks == true else { return }
               self?.handleTopicAdded(topic)
             }
           },
           topicsRemoved: { [weak self] topics in
             Task { @MainActor in
+              guard self?.acceptsPresentationCallbacks == true else { return }
               self?.handleTopicsRemoved(topics)
             }
           },
           topicUpdated: { [weak self] topic in
             Task { @MainActor in
+              guard self?.acceptsPresentationCallbacks == true else { return }
               self?.handleTopicUpdated(topic)
             }
           }
@@ -4142,12 +4713,10 @@ public final class ChatSessionViewModel: ObservableObject {
     handledSendFailureTipAttempts.removeAll()
     operationRequestIds.removeAll()
     replyResolutionRequestIds.removeAll()
-    inputTranslationRequestId = nil
-    inputTranslationBatch = nil
-    translatedInputMentions.removeAll()
     voiceToTextRequestIds.removeAll()
     aiStreamActionRequestIds.removeAll()
     mentionSelectionGeneration += 1
+    restoresInputFocusAfterMentionSelection = false
     remoteTypingTimeoutTask?.cancel()
     remoteTypingTimeoutTask = nil
     lastSentTypingState = false
@@ -4155,7 +4724,7 @@ public final class ChatSessionViewModel: ObservableObject {
     state.p2pPresence.isTyping = false
     state.p2pPresence.lastTypingTime = nil
     state.input.recording = ChatVoiceRecordingState()
-    state.audioPlayback = ChatAudioPlaybackState()
+    state.audioPlayback = makeAudioPlaybackState()
     state.route.handlingState = .idle
     state.isLoadingOlder = false
     state.isLoadingNewer = false
@@ -4164,7 +4733,7 @@ public final class ChatSessionViewModel: ObservableObject {
   }
 
   public func captureTimelinePositionBeforeRoute() {
-    guard !hasRouteTimelineRestoreSnapshot else {
+    guard acceptsPresentationCallbacks, !hasRouteTimelineRestoreSnapshot else {
       return
     }
     cancelTimelineBottomPinning()
@@ -4172,6 +4741,7 @@ public final class ChatSessionViewModel: ObservableObject {
   }
 
   public func restoreTimelinePositionAfterRouteReturnIfNeeded() {
+    guard acceptsPresentationCallbacks else { return }
     restoreTimelinePositionAfterReturnIfNeeded()
   }
 
@@ -4190,7 +4760,7 @@ public final class ChatSessionViewModel: ObservableObject {
       lastStableVisibleTimelineAnchorId,
     ])
     timelineRestoreWasAtBottom = isTimelineBottomVisible && isLatestTimelineRowVisibleInCurrentSnapshot()
-    timelineRestoreBottomMessageId = timelineRestoreWasAtBottom ? state.rows.last?.id : nil
+    timelineRestoreBottomMessageId = timelineRestoreWasAtBottom ? state.rows.last?.uiID : nil
     if routeScoped {
       hasRouteTimelineRestoreSnapshot = true
     }
@@ -4199,7 +4769,7 @@ public final class ChatSessionViewModel: ObservableObject {
   private func currentFirstVisibleTimelineRowId() -> String? {
     state.rows.first { row in
       !messageIds(for: row).isDisjoint(with: visibleTimelineRowIds)
-    }?.id
+    }?.uiID
   }
 
   private func isLatestTimelineRowVisibleInCurrentSnapshot() -> Bool {
@@ -4342,6 +4912,7 @@ public final class ChatSessionViewModel: ObservableObject {
 
     let typingToken = ChatRepo.shared.addP2PTypingEventListener(conversationId: context.conversationId) { [weak self] event in
       Task { @MainActor in
+        guard self?.acceptsPresentationCallbacks == true else { return }
         self?.handleRemoteTypingEvent(event)
       }
     }
@@ -4354,6 +4925,7 @@ public final class ChatSessionViewModel: ObservableObject {
     let subscribeToken = SubscribeRepo.shared.addSubscribeEventListener(
       NESubscribeEvent(userStatusChanged: { [weak self] statuses in
         Task { @MainActor in
+          guard self?.acceptsPresentationCallbacks == true else { return }
           self?.handleUserStatusChanged(statuses)
         }
       })
@@ -4373,6 +4945,7 @@ public final class ChatSessionViewModel: ObservableObject {
     subscribedPresenceAccountId = targetAccountId
     SubscribeRepo.shared.subscribeSwiftUIOnlineState(accountId: targetAccountId) { [weak self] onlineState, error in
       Task { @MainActor in
+        guard self?.acceptsPresentationCallbacks == true else { return }
         guard let self,
               self.subscribedPresenceAccountId == targetAccountId else {
           return
@@ -4525,7 +5098,7 @@ public final class ChatSessionViewModel: ObservableObject {
       displayName: row.senderName,
       avatarURL: row.avatarURL,
       source: isSelf ? .selfAvatar : .contactAvatar,
-      isRobot: false,
+      isRobot: context.kind == .botSubSession,
       message: row,
       context: context
     )
@@ -4538,7 +5111,7 @@ public final class ChatSessionViewModel: ObservableObject {
         Task { @MainActor in
           guard let self,
                 self.userProfileRouteGeneration == generation,
-                self.row(id: row.id) != nil else {
+                self.row(id: row.uiID) != nil else {
             return
           }
           var robotAwareRequest = request
@@ -4611,6 +5184,7 @@ public final class ChatSessionViewModel: ObservableObject {
 
   private func handleMentionSelectionResult(_ result: Result<ChatMentionSelectionResult, Error>,
                                             trigger: ChatMentionSelectionTrigger) {
+    defer { restoreInputFocusAfterMentionSelectionIfNeeded() }
     switch result {
     case .success(let selection):
       let targets = selection.targets.filter { !$0.mentionAccountId.isEmpty }
@@ -4623,6 +5197,16 @@ public final class ChatSessionViewModel: ObservableObject {
     case .failure(let error):
       state.toast = boundaryFailureToast(for: error)
     }
+  }
+
+  /// 与 Swift 一致：@ 成员选择页关闭（选择或取消）后回到输入态，用户可以继续输入。
+  private func restoreInputFocusAfterMentionSelectionIfNeeded() {
+    guard restoresInputFocusAfterMentionSelection else {
+      return
+    }
+    restoresInputFocusAfterMentionSelection = false
+    state.input.mode = .text
+    state.input.focusRevision &+= 1
   }
 
   private func handleNativeBoundaryResult(_ result: Result<ChatNativeBoundaryResult, Error>,
@@ -4658,9 +5242,11 @@ public final class ChatSessionViewModel: ObservableObject {
     nativeBoundaryPresentationLifecycle = NativeBoundaryPresentationLifecycle()
     captureTimelinePositionBeforeRoute()
     setPageVisible(false)
+    presentationViewStatusInvalidationSubject.send(())
   }
 
   private func finishNativeBoundaryPresentation(keepsTimelineHidden: Bool) {
+    guard acceptsPresentationCallbacks else { return }
     guard !keepsTimelineHidden else {
       nativeBoundaryPresentationLifecycle = nil
       return
@@ -4672,7 +5258,7 @@ public final class ChatSessionViewModel: ObservableObject {
     lifecycle.didComplete = true
     nativeBoundaryPresentationLifecycle = lifecycle
     if lifecycle.didReturn {
-      completeNativeBoundaryReturn(id: lifecycle.id, reactivatesPage: true)
+      completeNativeBoundaryReturn(id: lifecycle.id, reactivatesPage: true, notifiesViewStatus: false)
       return
     }
 
@@ -4713,7 +5299,8 @@ public final class ChatSessionViewModel: ObservableObject {
   }
 
   private func completeNativeBoundaryReturn(id: UUID,
-                                            reactivatesPage: Bool) {
+                                            reactivatesPage: Bool,
+                                            notifiesViewStatus: Bool = true) {
     guard nativeBoundaryPresentationLifecycle?.id == id else {
       return
     }
@@ -4721,6 +5308,7 @@ public final class ChatSessionViewModel: ObservableObject {
     if reactivatesPage {
       setPageVisible(true)
     }
+    if notifiesViewStatus { presentationViewStatusInvalidationSubject.send(()) }
   }
 
   private func nativeBoundaryResultKeepsTimelineHidden(
@@ -4861,16 +5449,19 @@ public final class ChatSessionViewModel: ObservableObject {
       }
       guard itemKind == kind else { return nil }
       guard let media else { return nil }
-      return ChatMediaItem(id: row.id, media: media, kind: itemKind, title: previewTitle)
+      var item = ChatMediaItem(id: row.id, media: media, kind: itemKind, title: previewTitle)
+      item.presentationIdentity = row.presentationIdentity
+      return item
     }
 
-    let preview = ChatMediaPreviewState(
+    var preview = ChatMediaPreviewState(
       id: row.id,
       kind: kind,
       media: media,
       title: ChatMessageMapper.previewText(for: row.content),
       mediaItems: allMediaItems
     )
+    preview.presentationIdentity = row.presentationIdentity
     let route = NEChatSwiftUIRoute.mediaPreview(preview)
 
     guard let handler = config.mediaPreviewHandler else {
@@ -4887,16 +5478,17 @@ public final class ChatSessionViewModel: ObservableObject {
               self.boundaryRequestGeneration == generation else {
           return
         }
+        defer { self.presentationViewStatusInvalidationSubject.send(()) }
         self.finishNativeBoundaryPresentation(
           keepsTimelineHidden: self.nativeBoundaryResultKeepsTimelineHidden(result)
         )
-        guard !requiresLoadedRow || self.row(id: row.id) != nil else {
+        guard !requiresLoadedRow || self.row(id: row.uiID) != nil else {
           return
         }
         self.handleInteractionBoundaryResult(
           result,
           fallbackRoute: route,
-          messageId: requiresLoadedRow ? row.id : nil
+          messageId: requiresLoadedRow ? row.uiID : nil
         )
       }
     }
@@ -4938,16 +5530,17 @@ public final class ChatSessionViewModel: ObservableObject {
               self.boundaryRequestGeneration == generation else {
           return
         }
+        defer { self.presentationViewStatusInvalidationSubject.send(()) }
         self.finishNativeBoundaryPresentation(
           keepsTimelineHidden: self.nativeBoundaryResultKeepsTimelineHidden(result)
         )
-        guard !requiresLoadedRow || self.row(id: row.id) != nil else {
+        guard !requiresLoadedRow || self.row(id: row.uiID) != nil else {
           return
         }
         self.handleInteractionBoundaryResult(
           result,
           fallbackRoute: route,
-          messageId: requiresLoadedRow ? row.id : nil
+          messageId: requiresLoadedRow ? row.uiID : nil
         )
       }
     }
@@ -4966,19 +5559,19 @@ public final class ChatSessionViewModel: ObservableObject {
       return
     }
 
-    let generation = beginMediaDownload(rowId: row.id)
+    let generation = beginMediaDownload(rowId: row.uiID)
     resourceDownloader.downloadFile(urlString: url.absoluteString, filePath: filePath, progress: { [weak self] progress in
       Task { @MainActor in
-        self?.updateDeliveryState(for: row.id, deliveryState: .pending(progress: Double(progress) / 100.0))
+        self?.updateDeliveryState(for: row.uiID, deliveryState: .pending(progress: Double(progress) / 100.0))
       }
     }) { [weak self] localPath, error in
       Task { @MainActor in
         guard let self,
-              self.finishMediaDownloadIfCurrent(rowId: row.id, generation: generation),
-              !requiresLoadedRow || self.row(id: row.id) != nil else {
+              self.finishMediaDownloadIfCurrent(rowId: row.uiID, generation: generation),
+              !requiresLoadedRow || self.row(id: row.uiID) != nil else {
           return
         }
-        self.updateDeliveryState(for: row.id, deliveryState: .sent)
+        self.updateDeliveryState(for: row.uiID, deliveryState: .sent)
         if let error {
           self.state.toast = NEChatErrorMessageMapper.toast(
             for: error,
@@ -4997,7 +5590,7 @@ public final class ChatSessionViewModel: ObservableObject {
           return
         }
         downloaded.localPath = resolvedLocalPath
-        self.updateMediaContent(for: row.id, media: downloaded, kind: kind)
+        self.updateMediaContent(for: row.uiID, media: downloaded, kind: kind)
       }
     }
   }
@@ -5014,19 +5607,19 @@ public final class ChatSessionViewModel: ObservableObject {
       return
     }
 
-    let generation = beginMediaDownload(rowId: row.id)
+    let generation = beginMediaDownload(rowId: row.uiID)
     resourceDownloader.downloadFile(urlString: url.absoluteString, filePath: filePath, progress: { [weak self] progress in
       Task { @MainActor in
-        self?.updateDeliveryState(for: row.id, deliveryState: .pending(progress: Double(progress) / 100.0))
+        self?.updateDeliveryState(for: row.uiID, deliveryState: .pending(progress: Double(progress) / 100.0))
       }
     }) { [weak self] localPath, error in
       Task { @MainActor in
         guard let self,
-              self.finishMediaDownloadIfCurrent(rowId: row.id, generation: generation),
-              !requiresLoadedRow || self.row(id: row.id) != nil else {
+              self.finishMediaDownloadIfCurrent(rowId: row.uiID, generation: generation),
+              !requiresLoadedRow || self.row(id: row.uiID) != nil else {
           return
         }
-        self.updateDeliveryState(for: row.id, deliveryState: .sent)
+        self.updateDeliveryState(for: row.uiID, deliveryState: .sent)
         if let error {
           self.state.toast = NEChatErrorMessageMapper.toast(
             for: error,
@@ -5040,7 +5633,7 @@ public final class ChatSessionViewModel: ObservableObject {
         let resolvedLocalPath = self.resolvedDownloadedPath(localPath, fallback: filePath) ?? filePath
         downloaded.localPath = resolvedLocalPath
         downloaded.fileExtension = self.downloadedFileExtension(file: downloaded, localPath: resolvedLocalPath, url: url)
-        self.updateContent(for: row.id, content: .file(downloaded))
+        self.updateContent(for: row.uiID, content: .file(downloaded))
       }
     }
   }
@@ -5061,13 +5654,13 @@ public final class ChatSessionViewModel: ObservableObject {
       Task { @MainActor in
         guard let self = self,
               self.boundaryRequestGeneration == generation,
-              !requiresLoadedRow || self.row(id: row.id) != nil else {
+              !requiresLoadedRow || self.row(id: row.uiID) != nil else {
           return
         }
         self.handleInteractionBoundaryResult(
           result,
           fallbackRoute: route,
-          messageId: requiresLoadedRow ? row.id : nil
+          messageId: requiresLoadedRow ? row.uiID : nil
         )
       }
     }
@@ -5093,16 +5686,24 @@ public final class ChatSessionViewModel: ObservableObject {
       Task { @MainActor in
         guard let self,
               self.boundaryRequestGeneration == generation,
-              !requiresLoadedRow || self.row(id: row.id) != nil else {
+              !requiresLoadedRow || self.row(id: row.uiID) != nil else {
           return
         }
         self.handleInteractionBoundaryResult(
           result,
           fallbackRoute: fallbackRoute,
-          messageId: requiresLoadedRow ? row.id : nil
+          messageId: requiresLoadedRow ? row.uiID : nil
         )
       }
     }
+  }
+
+  private func makeAudioPlaybackState(messageId: String? = nil,
+                                      phase: ChatAudioPlaybackPhase = .idle) -> ChatAudioPlaybackState {
+    let source = messageId.flatMap { row(id: $0) }
+    var result = ChatAudioPlaybackState(messageId: source?.id ?? messageId, phase: phase)
+    result.presentationMessageID = source?.presentationIdentity
+    return result
   }
 
   private func toggleAudioPlayback(row: MessageRowState,
@@ -5116,7 +5717,7 @@ public final class ChatSessionViewModel: ObservableObject {
       return
     }
 
-    let shouldStop = state.audioPlayback.messageId == row.id &&
+    let shouldStop = state.audioPlayback.uiMessageID == row.id &&
       (state.audioPlayback.phase == .playing || audio.isPlaying)
     audioPlaybackGeneration += 1
     let generation = audioPlaybackGeneration
@@ -5125,7 +5726,7 @@ public final class ChatSessionViewModel: ObservableObject {
       Task { @MainActor in
         self?.handleAudioPlaybackResult(
           result,
-          messageId: row.id,
+          messageId: row.uiID,
           generation: generation,
           requiresLoadedRow: requiresLoadedRow
         )
@@ -5133,8 +5734,8 @@ public final class ChatSessionViewModel: ObservableObject {
     }
 
     if shouldStop {
-      state.audioPlayback = ChatAudioPlaybackState()
-      updateAudioPlayingState(messageId: row.id, isPlaying: false)
+      state.audioPlayback = makeAudioPlaybackState()
+      updateAudioPlayingState(messageId: row.uiID, isPlaying: false)
       let request = ChatAudioPlaybackRequest(messageId: row.id, audio: audio, context: context)
       handler.stopAudio(request, completion: completion)
       return
@@ -5154,7 +5755,7 @@ public final class ChatSessionViewModel: ObservableObject {
       } else {
         handleAudioPlaybackResult(
           .failure(ChatAudioPlaybackError.unavailable),
-          messageId: row.id,
+          messageId: row.uiID,
           generation: generation,
           requiresLoadedRow: requiresLoadedRow
         )
@@ -5163,8 +5764,8 @@ public final class ChatSessionViewModel: ObservableObject {
     }
 
     let request = ChatAudioPlaybackRequest(messageId: row.id, audio: playableAudio, context: context)
-    state.audioPlayback = ChatAudioPlaybackState(messageId: row.id, phase: .playing)
-    updateAudioPlayingState(messageId: row.id, isPlaying: true)
+    state.audioPlayback = makeAudioPlaybackState(messageId: row.uiID, phase: .playing)
+    updateAudioPlayingState(messageId: row.uiID, isPlaying: true)
     handler.playAudio(request, completion: completion)
   }
 
@@ -5173,19 +5774,19 @@ public final class ChatSessionViewModel: ObservableObject {
                                          generation: Int,
                                          requiresLoadedRow: Bool = true) {
     guard audioPlaybackGeneration == generation,
-          !requiresLoadedRow || row(id: messageId) != nil else {
+          !requiresLoadedRow || state.rows.contains(where: { rowMatchesPresentation($0, id: messageId) }) else {
       return
     }
 
     switch result {
     case .success(.playing):
-      state.audioPlayback = ChatAudioPlaybackState(messageId: messageId, phase: .playing)
+      state.audioPlayback = makeAudioPlaybackState(messageId: messageId, phase: .playing)
       updateAudioPlayingState(messageId: messageId, isPlaying: true)
     case .success(.stopped):
-      state.audioPlayback = ChatAudioPlaybackState()
+      state.audioPlayback = makeAudioPlaybackState()
       updateAudioPlayingState(messageId: messageId, isPlaying: false)
     case .failure(let error):
-      state.audioPlayback = ChatAudioPlaybackState()
+      state.audioPlayback = makeAudioPlaybackState()
       updateAudioPlayingState(messageId: messageId, isPlaying: false)
       state.toast = ChatToastState(message: audioPlaybackFailureMessage(for: error), style: .error)
     }
@@ -5233,7 +5834,7 @@ public final class ChatSessionViewModel: ObservableObject {
     appendRows(rows)
     handleTeamInfoNotifications(in: currentMessages)
     handleTeamLifecycleNotifications(in: currentMessages)
-    if shouldStickToBottom, let lastId = rows.last?.id {
+    if shouldStickToBottom, let lastId = rows.last?.uiID {
       clearPendingNewMessageIds()
       state.newMessageIndicator = nil
       // Match UIKit's jumpDownMessage path for an incoming message on the
@@ -5252,23 +5853,82 @@ public final class ChatSessionViewModel: ObservableObject {
     }
   }
 
-  private func row(id: String) -> MessageRowState? {
+  private func cacheExactMessageContext(_ messages: [V2NIMMessage]) {
+    for message in messages {
+      let identity = ChatSDKMessageIdentity(message: message)
+      messageContextById[.object(identity.objectID)] = message
+      for alias in identity.stableAliases {
+        messageContextById[.sdk(alias)] = message
+      }
+    }
+  }
+
+  private func exactMessageContext(for row: MessageRowState) -> V2NIMMessage? {
+    guard let identity = row.sourceProvenance.identity else { return nil }
+    if let message = messageContextById[.object(identity.objectID)] { return message }
+    for alias in identity.stableAliases {
+      if let message = messageContextById[.sdk(alias)] { return message }
+    }
+    return nil
+  }
+
+  private func projectedRow(_ row: MessageRowState, owner: ChatPresentationOwner,
+                            existing: [MessageRowState]) -> MessageRowState {
+    var next = row
+    if let identity = row.sourceProvenance.identity {
+      let match = existing.first {
+        $0.presentationIdentity != nil &&
+          $0.sourceProvenance.identity.map(identity.matchesVisibleIdentity) == true
+      }
+      next.presentationIdentity = match?.presentationIdentity ?? identity.presentationID(occurrenceID: owner.occurrenceID)
+    } else if row.presentationIdentity == nil {
+      next.presentationIdentity = "chat-ui:\(owner.occurrenceID.uuidString):manual:\(UUID().uuidString)"
+    }
+    return next
+  }
+
+  private func indexPresentationMessages() {
+    for row in state.rows {
+      if let message = exactMessageContext(for: row) {
+        messageContextById[.presentation(row.uiID)] = message
+      }
+    }
+  }
+
+  func presentationRow(id: String) -> MessageRowState? {
+    state.rows.first { $0.uiID == id }
+  }
+
+  private func businessRow(id: String) -> MessageRowState? {
     state.rows.first { $0.id == id || $0.serverId == id }
   }
 
+  private func legacyPresentationID(_ businessID: String) -> String? {
+    presentationOwnership.owner == nil ? businessID : businessRow(id: businessID)?.uiID
+  }
+
+  private func row(id: String) -> MessageRowState? {
+    presentationOwnership.owner == nil ? businessRow(id: id) : presentationRow(id: id)
+  }
+
+  private func rowMatchesPresentation(_ row: MessageRowState, id: String) -> Bool {
+    row.uiID == id || (presentationOwnership.owner == nil && row.serverId == id)
+  }
+
   private func indexOfRow(matching id: String) -> Int? {
-    state.rows.firstIndex { $0.id == id || $0.serverId == id }
+    state.rows.firstIndex { rowMatchesPresentation($0, id: id) }
   }
 
   private func cacheMessageContext(_ messages: [V2NIMMessage]) {
+    if presentationOwnership.phase == .owned { cacheExactMessageContext(messages) }
     for message in messages {
       let stableId = ChatMessageMapper.stableMessageId(for: message)
-      messageContextById[stableId] = message
+      messageContextById[.legacy(stableId)] = message
       if let clientId = message.messageClientId, !clientId.isEmpty {
-        messageContextById[clientId] = message
+        messageContextById[.legacy(clientId)] = message
       }
       if let serverId = message.messageServerId, !serverId.isEmpty {
-        messageContextById[serverId] = message
+        messageContextById[.legacy(serverId)] = message
       }
     }
   }
@@ -5284,7 +5944,15 @@ public final class ChatSessionViewModel: ObservableObject {
     for row in state.rows {
       validIds.formUnion(messageIds(for: row))
     }
-    messageContextById = messageContextById.filter { validIds.contains($0.key) }
+    var validKeys = Set(validIds.map(ChatMessageContextKey.legacy))
+    for row in state.rows {
+      if let identity = row.sourceProvenance.identity {
+        validKeys.insert(.object(identity.objectID))
+        validKeys.formUnion(identity.stableAliases.map(ChatMessageContextKey.sdk))
+      }
+      if let key = row.presentationIdentity { validKeys.insert(.presentation(key)) }
+    }
+    messageContextById = messageContextById.filter { validKeys.contains($0.key) }
     outgoingTextPresentationByMessageId = outgoingTextPresentationByMessageId.filter {
       validIds.contains($0.key)
     }
@@ -5308,13 +5976,112 @@ public final class ChatSessionViewModel: ObservableObject {
     return true
   }
 
+  private enum ObjectOperation {
+    case delete, revoke, pin(Bool), top, untop, unpin, collect
+  }
+
+  private func dispatchObjectOperation(_ operation: ObjectOperation, id: String?,
+                                       displayRow: MessageRowState? = nil,
+                                       completion: @escaping (Result<ChatOperationResult, Error>) -> Void) {
+    let target = displayRow ?? id.flatMap { row(id: $0) }
+    let message = target.flatMap { messageContextMessage(for: $0) }
+    if presentationOwnership.owner != nil {
+      if case .untop = operation, message == nil,
+         presentationOwnership.phase == .owned,
+         let source = target?.sourceProvenance.identity,
+         state.topMessage?.row?.sourceProvenance.identity == source,
+         let sourceClientID = source.sourceClientID {
+        // loadTopMessage returns a mapped source row, not an SDK entity. Only
+        // this current external top source may use its actual raw client value.
+        operationPerformer.untopMessage(id: sourceClientID, context: context, completion: completion)
+        return
+      }
+      guard presentationOwnership.phase == .owned, let message else {
+        completion(.failure(ChatExactMessageBridge.missingClientError()))
+        return
+      }
+      switch operation {
+      case .delete:
+        guard message.messageClientId != nil else { completion(.failure(ChatExactMessageBridge.missingClientError())); return }
+        operationPerformer.deleteMessage(exactMessage: message, completion: completion)
+      case .revoke: operationPerformer.revokeMessage(exactMessage: message, completion: completion)
+      case let .pin(isPinned): operationPerformer.pinMessage(exactMessage: message, isPinned: isPinned, completion: completion)
+      case .top: operationPerformer.topMessage(exactMessage: message, context: context, completion: completion)
+      case .untop:
+        guard message.messageClientId != nil else { completion(.failure(ChatExactMessageBridge.missingClientError())); return }
+        operationPerformer.untopMessage(exactMessage: message, context: context, completion: completion)
+      case .unpin: operationPerformer.unpinMessage(exactMessage: message, completion: completion)
+      case .collect: operationPerformer.collectMessage(exactMessage: message, conversationName: title, displayRow: target, completion: completion)
+      }
+      return
+    }
+    // Preserve all original legacy overload choices and their default behavior.
+    switch operation {
+    case .delete: operationPerformer.deleteMessage(id: id ?? "", completion: completion)
+    case .revoke:
+      if let message { operationPerformer.revokeMessage(message: message, completion: completion) }
+      else { operationPerformer.revokeMessage(id: id ?? "", completion: completion) }
+    case let .pin(isPinned):
+      if let message { operationPerformer.pinMessage(message: message, isPinned: isPinned, completion: completion) }
+      else { operationPerformer.pinMessage(id: id ?? "", isPinned: isPinned, completion: completion) }
+    case .top: operationPerformer.topMessage(id: id ?? "", context: context, completion: completion)
+    case .untop: operationPerformer.untopMessage(id: id, context: context, completion: completion)
+    case .unpin: operationPerformer.unpinMessage(id: id ?? "", completion: completion)
+    case .collect: operationPerformer.collectMessage(id: id ?? "", conversationName: title, displayRow: target, completion: completion)
+    }
+  }
+
+  private func dispatchVoiceToText(id: String,
+                                   completion: @escaping (Result<String, Error>) -> Void) {
+    if presentationOwnership.owner != nil {
+      guard presentationOwnership.phase == .owned, let row = presentationRow(id: id),
+            let message = exactMessageContext(for: row) else {
+        completion(.failure(ChatExactMessageBridge.missingClientError())); return
+      }
+      operationPerformer.voiceToText(exactMessage: message, completion: completion)
+    } else { operationPerformer.voiceToText(id: id, completion: completion) }
+  }
+
+  private func dispatchAIStreamAction(_ action: AIStreamAction, id: String,
+                                      completion: @escaping (Result<AIStreamActionResult, Error>) -> Void) {
+    if presentationOwnership.owner != nil {
+      guard presentationOwnership.phase == .owned, let row = presentationRow(id: id),
+            let message = exactMessageContext(for: row) else {
+        completion(.failure(ChatExactMessageBridge.missingClientError())); return
+      }
+      aiStreamActionPerformer.perform(action, exactMessage: message, completion: completion)
+    } else { aiStreamActionPerformer.perform(action, messageId: id, completion: completion) }
+  }
+
+  private func dispatchForwardMessages(ids: [String], messages: [V2NIMMessage]?,
+                                       targets: [ChatForwardTargetState], comment: String?, merged: Bool,
+                                       sourceConversationId: String, sourceConversationName: String?, depth: Int,
+                                       completion: @escaping (Result<ChatOperationResult, Error>) -> Void) {
+    if presentationOwnership.owner != nil, let actual = messages {
+      guard presentationOwnership.phase == .owned, !actual.isEmpty else {
+        completion(.failure(ChatExactMessageBridge.missingClientError())); return
+      }
+      operationPerformer.forwardMessages(exactMessages: actual, targets: targets, comment: comment,
+                                         merged: merged, sourceConversationId: sourceConversationId,
+                                         sourceConversationName: sourceConversationName, depth: depth, completion: completion)
+    } else if let messages {
+      operationPerformer.forwardMessages(messages: messages, targets: targets, comment: comment,
+                                         merged: merged, sourceConversationId: sourceConversationId,
+                                         sourceConversationName: sourceConversationName, depth: depth, completion: completion)
+    } else {
+      operationPerformer.forwardMessages(ids: ids, targets: targets, comment: comment,
+                                         merged: merged, sourceConversationId: sourceConversationId,
+                                         sourceConversationName: sourceConversationName, depth: depth, completion: completion)
+    }
+  }
+
   private func deleteMessage(id: String) {
     guard guardRuntimeAllowsNetworkOperation() else {
       return
     }
     let operationKey = operationRequestKey("delete", ids: [id])
     let requestId = beginOperationRequest(key: operationKey)
-    operationPerformer.deleteMessage(id: id) { [weak self] result in
+    dispatchObjectOperation(.delete, id: id) { [weak self] result in
       Task { @MainActor in
         guard let self,
               self.isOperationRequestCurrent(key: operationKey, requestId: requestId, existingMessageIds: [id]) else {
@@ -5351,13 +6118,13 @@ public final class ChatSessionViewModel: ObservableObject {
       return
     }
 
-    let operationKey = operationRequestKey("copy", ids: [row.id])
+    let operationKey = operationRequestKey("copy", ids: [row.uiID])
     let requestId = beginOperationRequest(key: operationKey)
     let request = ChatClipboardRequest(text: text, message: row, context: context)
     clipboardHandler.copyText(request) { [weak self] result in
       Task { @MainActor in
         guard let self,
-              self.isOperationRequestCurrent(key: operationKey, requestId: requestId, existingMessageIds: [row.id]) else {
+              self.isOperationRequestCurrent(key: operationKey, requestId: requestId, existingMessageIds: [row.uiID]) else {
           return
         }
         self.finishOperationRequest(key: operationKey, requestId: requestId)
@@ -5424,7 +6191,7 @@ public final class ChatSessionViewModel: ObservableObject {
 
     for id in ids {
       group.enter()
-      operationPerformer.deleteMessage(id: id) { result in
+      dispatchObjectOperation(.delete, id: id) { result in
         if case let .failure(error) = result {
           errorLock.lock()
           if firstError == nil {
@@ -5542,12 +6309,7 @@ public final class ChatSessionViewModel: ObservableObject {
         }
       }
     }
-    if let targetRow,
-       let message = messageContextMessage(for: targetRow) {
-      operationPerformer.revokeMessage(message: message, completion: completion)
-    } else {
-      operationPerformer.revokeMessage(id: id, completion: completion)
-    }
+    dispatchObjectOperation(.revoke, id: id, completion: completion)
   }
 
   private func revokeFailureToast(for error: Error) -> ChatToastState {
@@ -5579,14 +6341,14 @@ public final class ChatSessionViewModel: ObservableObject {
   }
 
   private func unpinRevokedMessageIfNeeded(id: String) {
-    operationPerformer.unpinMessage(id: id) { _ in }
+    dispatchObjectOperation(.unpin, id: id) { _ in }
   }
 
   private func pinMessage(row: MessageRowState, isPinned: Bool) {
     guard guardRuntimeAllowsNetworkOperation() else {
       return
     }
-    let id = row.id
+    let id = row.uiID
     let operationKey = operationRequestKey("pin", ids: [id])
     let requestId = beginOperationRequest(key: operationKey)
     let completion: (Result<ChatOperationResult, Error>) -> Void = { [weak self] result in
@@ -5614,11 +6376,7 @@ public final class ChatSessionViewModel: ObservableObject {
         }
       }
     }
-    if let message = messageContextMessage(for: row) {
-      operationPerformer.pinMessage(message: message, isPinned: isPinned, completion: completion)
-    } else {
-      operationPerformer.pinMessage(id: id, isPinned: isPinned, completion: completion)
-    }
+    dispatchObjectOperation(.pin(isPinned), id: id, displayRow: row, completion: completion)
   }
 
   private func loadTeamTopMessageIfNeeded(showFailureToast: Bool = false) {
@@ -5653,7 +6411,7 @@ public final class ChatSessionViewModel: ObservableObject {
     }
     let operationKey = operationRequestKey("top", ids: [id])
     let requestId = beginOperationRequest(key: operationKey)
-    operationPerformer.topMessage(id: id, context: context) { [weak self] result in
+    dispatchObjectOperation(.top, id: id) { [weak self] result in
       Task { @MainActor in
         guard let self,
               self.isOperationRequestCurrent(key: operationKey, requestId: requestId, existingMessageIds: [id]) else {
@@ -5670,19 +6428,28 @@ public final class ChatSessionViewModel: ObservableObject {
     }
   }
 
-  private func untopMessage(id: String?) {
+  private func untopMessage(id: String?, sourceRow: MessageRowState? = nil) {
     guard guardRuntimeAllowsNetworkOperation() else {
       return
     }
     let operationKey = operationRequestKey("untop", ids: [id].compactMap { $0 })
     let requestId = beginOperationRequest(key: operationKey)
-    operationPerformer.untopMessage(id: id, context: context) { [weak self] result in
+    let sourceOwner = presentationOwnership.owner
+    let sourceWindow = state.timelinePresentationGeneration
+    let topSource = state.topMessage?.row?.sourceProvenance.identity
+    dispatchObjectOperation(.untop, id: id, displayRow: sourceRow) { [weak self] result in
       Task { @MainActor in
         guard let self,
               self.isOperationRequestCurrent(key: operationKey,
                                              requestId: requestId,
                                              existingMessageIds: []) else {
           return
+        }
+        if let sourceOwner {
+          guard self.presentationOwnership.phase == .owned,
+                self.presentationOwnership.owner == sourceOwner,
+                self.state.timelinePresentationGeneration == sourceWindow,
+                self.state.topMessage?.row?.sourceProvenance.identity == topSource else { return }
         }
         self.finishOperationRequest(key: operationKey, requestId: requestId)
         switch result {
@@ -5743,10 +6510,10 @@ public final class ChatSessionViewModel: ObservableObject {
     guard guardRuntimeAllowsNetworkOperation() else {
       return
     }
-    let id = row.id
+    let id = row.uiID
     let operationKey = operationRequestKey("collect", ids: [id])
     let requestId = beginOperationRequest(key: operationKey)
-    operationPerformer.collectMessage(id: id, conversationName: title, displayRow: row) { [weak self] result in
+    dispatchObjectOperation(.collect, id: id, displayRow: row) { [weak self] result in
       Task { @MainActor in
         guard let self,
               self.isOperationRequestCurrent(key: operationKey, requestId: requestId, existingMessageIds: [id]) else {
@@ -5793,7 +6560,7 @@ public final class ChatSessionViewModel: ObservableObject {
     }
     let operationKey = operationRequestKey("forward", ids: messageIds + selection.targets.map(\.conversationId))
     let requestId = beginOperationRequest(key: operationKey)
-    operationPerformer.forwardMessages(ids: messageIds,
+    dispatchForwardMessages(ids: messageIds, messages: nil,
                                        targets: selection.targets,
                                        comment: selection.comment,
                                        merged: merged,
@@ -5847,7 +6614,7 @@ public final class ChatSessionViewModel: ObservableObject {
     }
     let operationKey = operationRequestKey("forward", ids: messageIds + selection.targets.map(\.conversationId))
     let requestId = beginOperationRequest(key: operationKey)
-    operationPerformer.forwardMessages(messages: messages,
+    dispatchForwardMessages(ids: [], messages: messages,
                                        targets: selection.targets,
                                        comment: selection.comment,
                                        merged: merged,
@@ -5918,268 +6685,6 @@ public final class ChatSessionViewModel: ObservableObject {
     return nickname.isEmpty ? title : nickname
   }
 
-  private func inputTranslationLanguages() -> [ChatTranslationLanguageState] {
-    ChatSwiftUIConfig.defaultInputTranslationLanguages()
-  }
-
-  private func inputTranslationSelectedLanguage(in languages: [ChatTranslationLanguageState]) -> String {
-    if languages.contains(where: { $0.code == selectedInputTranslationLanguage }) {
-      return selectedInputTranslationLanguage
-    }
-    if languages.contains(where: { $0.code == IMKitConfigCenter.shared.translationTargetLanguage }) {
-      return IMKitConfigCenter.shared.translationTargetLanguage
-    }
-    if let firstLanguage = languages.first?.code {
-      return firstLanguage
-    }
-    return config.defaultTranslationLanguage
-  }
-
-  private func inputTranslationSegments(sourceText: String,
-                                        mentions: [ChatMentionState]) -> [InputTranslationSegment] {
-    let mentions = validatedMentions(mentions, in: sourceText)
-      .sorted { $0.start < $1.start }
-    guard !mentions.isEmpty else {
-      return [translatableInputSegment(sourceText)]
-    }
-
-    var segments = [InputTranslationSegment]()
-    var cursor = 0
-    for mention in mentions {
-      guard let mentionRange = range(for: mention, in: sourceText),
-            mentionRange.lowerBound >= cursor else {
-        continue
-      }
-      if cursor < mentionRange.lowerBound {
-        segments.append(translatableInputSegment(
-          inputTextFragment(cursor ..< mentionRange.lowerBound, in: sourceText)
-        ))
-      }
-
-      let mentionText = inputTextFragment(mentionRange, in: sourceText)
-      segments.append(translatableMentionSegment(mentionText, mention: mention))
-      cursor = mentionRange.upperBound
-    }
-
-    if cursor < sourceText.utf16.count {
-      segments.append(translatableInputSegment(
-        inputTextFragment(cursor ..< sourceText.utf16.count, in: sourceText)
-      ))
-    }
-    return segments.isEmpty ? [translatableInputSegment(sourceText)] : segments
-  }
-
-  private func translatableInputSegment(_ text: String) -> InputTranslationSegment {
-    let leadingWhitespace = String(text.prefix(while: \Character.isWhitespace))
-    let withoutLeading = text.dropFirst(leadingWhitespace.count)
-    let trailingWhitespace = String(withoutLeading.reversed().prefix(while: \Character.isWhitespace).reversed())
-    let coreEnd = withoutLeading.index(
-      withoutLeading.endIndex,
-      offsetBy: -trailingWhitespace.count
-    )
-    let core = String(withoutLeading[..<coreEnd])
-    return InputTranslationSegment(
-      sourceText: core,
-      outputPrefix: leadingWhitespace,
-      outputSuffix: trailingWhitespace,
-      translatedText: core.isEmpty ? text : nil,
-      mention: nil
-    )
-  }
-
-  private func translatableMentionSegment(_ text: String,
-                                           mention: ChatMentionState) -> InputTranslationSegment {
-    let mentionPrefix = text.first == "@" ? "@" : ""
-    let name = mentionPrefix.isEmpty ? text : String(text.dropFirst())
-    return InputTranslationSegment(
-      sourceText: name,
-      outputPrefix: mentionPrefix,
-      outputSuffix: "",
-      translatedText: name.isEmpty ? text : nil,
-      mention: mention
-    )
-  }
-
-  private func inputTextFragment(_ range: Range<Int>, in text: String) -> String {
-    let boundedStart = min(max(0, range.lowerBound), text.utf16.count)
-    let boundedEnd = min(max(boundedStart, range.upperBound), text.utf16.count)
-    return (text as NSString).substring(with: NSRange(
-      location: boundedStart,
-      length: boundedEnd - boundedStart
-    ))
-  }
-
-  private func translateNextInputSegment() {
-    guard var batch = inputTranslationBatch,
-          inputTranslationRequestId == batch.requestId else {
-      return
-    }
-    guard let segmentIndex = batch.segments.firstIndex(where: { $0.translatedText == nil }) else {
-      let translated = translatedInputState(from: batch.segments)
-      inputTranslationBatch = nil
-      finishInputTranslation(
-        text: translated.text,
-        mentions: translated.mentions,
-        requestId: batch.requestId
-      )
-      return
-    }
-
-    let segment = batch.segments[segmentIndex]
-    let childRequestId = UUID().uuidString
-    batch.activeSegmentIndex = segmentIndex
-    batch.activeRequestId = childRequestId
-    inputTranslationBatch = batch
-    proxyInputTranslation(
-      text: segment.sourceText,
-      accountId: batch.accountId,
-      requestId: childRequestId,
-      batchRequestId: batch.requestId,
-      promptKey: batch.promptKey,
-      targetLanguage: batch.targetLanguage
-    )
-  }
-
-  private func proxyInputTranslation(text: String,
-                                     accountId: String,
-                                     requestId: String,
-                                     batchRequestId: String,
-                                     promptKey: String,
-                                     targetLanguage: String) {
-    let request = NEAIModelCallRequest(
-      accountId: accountId,
-      requestId: requestId,
-      text: text,
-      temperature: NEAIUserManager.shared.getTranslateTemperature(),
-      promptVariables: [promptKey: targetLanguage]
-    )
-    aiRepo.proxyAIModelCall(request) { [weak self] error in
-      Task { @MainActor in
-        guard let self,
-              self.inputTranslationRequestId == batchRequestId,
-              let error else {
-          return
-        }
-        if let batch = self.inputTranslationBatch,
-           batch.activeRequestId != requestId {
-          return
-        }
-        self.handleInputTranslationFailure(error)
-      }
-    }
-  }
-
-  private func handleInputTranslationResult(_ result: NEAIModelCallResult) {
-    if var batch = inputTranslationBatch {
-      guard inputTranslationRequestId == batch.requestId,
-            result.requestId == batch.activeRequestId,
-            let segmentIndex = batch.activeSegmentIndex,
-            batch.segments.indices.contains(segmentIndex) else {
-        return
-      }
-      guard result.code == 200 else {
-        handleInputTranslationFailure(NSError(
-          domain: NEChatUIKitSwiftUIConstants.moduleName,
-          code: result.code,
-          userInfo: [NSLocalizedDescriptionKey: result.text]
-        ))
-        return
-      }
-      let segment = batch.segments[segmentIndex]
-      batch.segments[segmentIndex].translatedText = translatedInputSegmentOutput(
-        result.text,
-        segment: segment
-      )
-      batch.activeSegmentIndex = nil
-      batch.activeRequestId = nil
-      inputTranslationBatch = batch
-      translateNextInputSegment()
-      return
-    }
-
-    guard let requestId = inputTranslationRequestId,
-          result.requestId == requestId else {
-      return
-    }
-    guard result.code == 200 else {
-      handleInputTranslationFailure(NSError(
-        domain: NEChatUIKitSwiftUIConstants.moduleName,
-        code: result.code,
-        userInfo: [NSLocalizedDescriptionKey: result.text]
-      ))
-      return
-    }
-    finishInputTranslation(text: result.text, requestId: requestId)
-  }
-
-  private func translatedInputSegmentOutput(_ translatedText: String,
-                                            segment: InputTranslationSegment) -> String {
-    guard segment.mention != nil else {
-      return segment.outputPrefix + translatedText + segment.outputSuffix
-    }
-    var translatedName = translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
-    if segment.outputPrefix == "@", translatedName.first == "@" {
-      translatedName.removeFirst()
-      translatedName = translatedName.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-    if translatedName.isEmpty {
-      translatedName = segment.sourceText
-    }
-    return segment.outputPrefix + translatedName + segment.outputSuffix
-  }
-
-  private func translatedInputState(
-    from segments: [InputTranslationSegment]
-  ) -> (text: String, mentions: [ChatMentionState]) {
-    var text = ""
-    var mentions = [ChatMentionState]()
-    var cursor = 0
-    for segment in segments {
-      let output = segment.translatedText ?? ""
-      if var mention = segment.mention, !output.isEmpty {
-        mention.displayText = output
-        mention.start = cursor
-        mention.end = cursor + output.utf16.count - 1
-        mentions.append(mention)
-      }
-      text += output
-      cursor += output.utf16.count
-    }
-    return (text, mentions)
-  }
-
-  private func finishInputTranslation(text: String,
-                                      mentions: [ChatMentionState] = [],
-                                      requestId: String) {
-    guard inputTranslationRequestId == requestId,
-          var inputTranslation = state.inputTranslation,
-          inputTranslation.requestId == requestId else {
-      return
-    }
-    inputTranslationRequestId = nil
-    inputTranslationBatch = nil
-    translatedInputMentions = mentions
-    inputTranslation.requestId = nil
-    inputTranslation.phase = .translated
-    inputTranslation.translatedText = text
-    state.inputTranslation = inputTranslation
-  }
-
-  private func handleInputTranslationFailure(_: Error?) {
-    inputTranslationRequestId = nil
-    inputTranslationBatch = nil
-    translatedInputMentions.removeAll()
-    if var inputTranslation = state.inputTranslation {
-      inputTranslation.requestId = nil
-      inputTranslation.phase = .idle
-      state.inputTranslation = inputTranslation
-    }
-    state.toast = ChatToastState(
-      message: NEChatUIKitSwiftUIBundle.localized("chat_translate_failed", value: "Translation failed"),
-      style: .error
-    )
-  }
-
   private func voiceToText(id: String) {
     guard guardRuntimeAllowsNetworkOperation() else {
       return
@@ -6193,7 +6698,7 @@ public final class ChatSessionViewModel: ObservableObject {
 
     let requestId = UUID()
     voiceToTextRequestIds[id] = requestId
-    operationPerformer.voiceToText(id: id) { [weak self] result in
+    dispatchVoiceToText(id: id) { [weak self] result in
       Task { @MainActor in
         guard let self,
               self.voiceToTextRequestIds[id] == requestId,
@@ -6284,7 +6789,7 @@ public final class ChatSessionViewModel: ObservableObject {
       return
     }
 
-    let pendingId = row.id
+    let pendingId = row.uiID
     let retryAliases = messageIds(for: row).union([pendingId])
     retrySendMessageAliases.formUnion(retryAliases)
     updateDeliveryState(for: pendingId, deliveryState: .pending(progress: nil))
@@ -6318,7 +6823,27 @@ public final class ChatSessionViewModel: ObservableObject {
     guard !rows.isEmpty else {
       return
     }
+    let lastRowIds = Set([state.rows.last?.uiID, state.rows.last?.serverId].compactMap { $0 })
+    let shouldKeepAtBottom = (isTimelineBottomVisible || state.keepsTimelineBottomPinned) &&
+      state.multiSelect == nil &&
+      !isHistoryContextActive &&
+      !lastRowIds.isEmpty &&
+      rows.contains { row in
+        guard case .aiStream = row.content else {
+          return false
+        }
+        return lastRowIds.contains(row.uiID) || (presentationOwnership.owner == nil && row.serverId.map(lastRowIds.contains) == true)
+      }
     upsertRows(rows)
+    if shouldKeepAtBottom, let lastId = state.rows.last?.uiID {
+      beginTimelineBottomPinning()
+      requestTimelineScroll(
+        to: lastId,
+        anchor: .bottom,
+        animated: false,
+        reason: .jumpToLatest
+      )
+    }
   }
 
   private func handleDeletedMessages(_ notifications: [V2NIMMessageDeletedNotification]) {
@@ -6335,8 +6860,9 @@ public final class ChatSessionViewModel: ObservableObject {
                                    placement: HistoryPlacement,
                                    requestStartedWhileNetworkBroken: Bool = false) {
     switch result {
-    case .success(let loadResult):
+    case .success(var loadResult):
       cacheMessageContext(loadResult.messages)
+      loadResult.rows = loadResult.rows.map(applyingDisplayCaches(to:))
       let reachedOfflineOlderBoundary = placement == .prepend &&
         !loadResult.hasMoreOlder &&
         !isHistoryTransportReady
@@ -6374,11 +6900,12 @@ public final class ChatSessionViewModel: ObservableObject {
         )
       if let initialLatestTargetId {
         beginTimelineBottomPinning()
-        requestInitialLatestScrollTarget(to: initialLatestTargetId)
+        requestInitialLatestScrollTarget(to: initialLatestTargetId,
+                                           sourceRow: loadResult.rows.first { $0.uiID == initialLatestTargetId })
       }
       let insertedRows = mergeRows(loadResult.rows, placement: placement)
       pendingPrependLoadedCount = placement == .prepend ? insertedRows.count : 0
-      pendingPrependLoadedTailId = placement == .prepend ? insertedRows.last?.id : nil
+      pendingPrependLoadedTailId = placement == .prepend ? insertedRows.last?.uiID : nil
       applyHistoryAnchors(from: loadResult, placement: placement)
       logHistoryResult(loadResult, placement: placement, insertedCount: insertedRows.count)
       state.phase = state.rows.isEmpty ? .empty : .loaded
@@ -6395,7 +6922,7 @@ public final class ChatSessionViewModel: ObservableObject {
         state.isLoadingOlder = false
       } else if placement == .prepend,
          pendingPrependAnchorId == nil,
-         let lastId = state.rows.last?.id {
+         let lastId = state.rows.last?.uiID {
         isHistoryContextActive = false
         isTimelineBottomVisible = false
         clearPendingPrependRestore()
@@ -6406,7 +6933,7 @@ public final class ChatSessionViewModel: ObservableObject {
           shouldScrollToLatestAfterReload = false
           beginTimelineBottomPinning()
           requestTimelineScroll(to: lastId, anchor: .bottom, animated: false, reason: .jumpToLatest)
-        } else if state.timelineScrollTarget?.messageId != lastId {
+        } else if state.timelineScrollTarget?.uiMessageID != lastId {
           beginTimelineBottomPinning()
           requestTimelineScroll(to: lastId, anchor: .bottom, animated: false, reason: .initialLatest)
         }
@@ -6732,7 +7259,7 @@ public final class ChatSessionViewModel: ObservableObject {
       isPinned: isPinned
     )
     state.rows = state.rows.map { row in
-      guard ids.contains(row.id) || row.serverId.map(ids.contains) == true else {
+      guard !messageIds(for: row).isDisjoint(with: ids) else {
         return row
       }
       var next = row
@@ -6791,6 +7318,26 @@ public final class ChatSessionViewModel: ObservableObject {
         }
         self.updateTeamMemberCount(team.map { Int($0.memberCount) })
         self.updateTeamTitle(team?.name)
+      }
+    }
+  }
+
+  private func refreshTeamStateAfterReconnect() {
+    guard context.kind == .team,
+          let teamId = Self.teamId(from: context) else {
+      return
+    }
+    teamTitleRequestGeneration += 1
+    let generation = teamTitleRequestGeneration
+    TeamRepo.shared.getTeamInfoFromCloud(teamId: teamId, teamType: .TEAM_TYPE_NORMAL) { [weak self] team, error in
+      Task { @MainActor in
+        guard let self, self.didAppear,
+              self.teamTitleRequestGeneration == generation,
+              error == nil, let team else {
+          return
+        }
+        self.handleTeamInfoUpdated(team)
+        self.refreshTeamMemberDisplayInfosIfNeeded()
       }
     }
   }
@@ -7689,7 +8236,8 @@ public final class ChatSessionViewModel: ObservableObject {
 
     state.rows = state.rows.map { row in
       guard shouldApplyReadReceipt(to: row),
-            let receipt = receiptMap[row.id] else {
+            let clientID = row.presentationIdentity == nil ? row.id : row.sourceProvenance.identity?.clientID,
+            let receipt = receiptMap[clientID] else {
         return row
       }
       var next = row
@@ -7715,7 +8263,7 @@ public final class ChatSessionViewModel: ObservableObject {
     )
     if let error {
       state.clientRuntime.lastErrorMessage = error.desc
-      NEChatSwiftUILogger.log("dataSync failed type=\(type.rawValue) syncState=\(syncState.rawValue) error=\(error.desc ?? "")")
+      NEChatSwiftUILogger.log("dataSync failed type=\(type.rawValue) syncState=\(syncState.rawValue) error=\(error.desc)")
     }
 
     if phase == .completed {
@@ -7760,7 +8308,10 @@ public final class ChatSessionViewModel: ObservableObject {
   }
 
   private var isHistoryTransportReady: Bool {
-    isSystemNetworkReachable &&
+    if let historyTransportReadyProvider {
+      return historyTransportReadyProvider()
+    }
+    return isSystemNetworkReachable &&
       clientEventSource.swiftUICurrentNetworkAvailable &&
       clientEventSource.swiftUICurrentConnectStatus == .CONNECT_STATUS_CONNECTED
   }
@@ -7897,8 +8448,7 @@ public final class ChatSessionViewModel: ObservableObject {
 
     if context.kind == .team,
        type == .DATA_SYNC_TYPE_TEAM_MEMBER {
-      loadTeamTopMessageIfNeeded(showFailureToast: false)
-      refreshTeamMemberDisplayInfosIfNeeded()
+      refreshTeamStateAfterReconnect()
     }
   }
 
@@ -7924,7 +8474,7 @@ public final class ChatSessionViewModel: ObservableObject {
     refreshRobotAwareMoreActionsIfNeeded()
     subscribeP2POnlineState()
     schedulePinnedMessageRefreshAfterReconnect()
-    loadTeamTopMessageIfNeeded(showFailureToast: false)
+    refreshTeamStateAfterReconnect()
     syncReadState(for: [])
     let wasOlderPaginationSuspended = isOlderPaginationSuspendedForNetworkBreak
     NEChatSwiftUILogger.log(
@@ -7987,6 +8537,9 @@ public final class ChatSessionViewModel: ObservableObject {
     // Keep the last confirmed pin display while offline. The generation bump
     // only prevents a pre-disconnect request from overwriting that cache.
     pinnedMessageRequestGeneration += 1
+    teamTitleRequestGeneration += 1
+    topMessageRequestGeneration += 1
+    teamInputMuteRequestGeneration += 1
   }
 
   private func refreshAfterDataSync() {
@@ -8071,7 +8624,7 @@ public final class ChatSessionViewModel: ObservableObject {
     }
     state.topic = ChatTopicState(title: topicDisplayTitle(currentTopic), isRemoved: true)
     state.toast = ChatToastState(
-      message: NEChatUIKitSwiftUIBundle.localized("bot_sub_session_removed", value: "This conversation was removed"),
+      message: NEChatUIKitSwiftUIBundle.localized("bot_sub_session_removed", value: "The current topic has been deleted."),
       style: .warning
     )
   }
@@ -8204,7 +8757,7 @@ public final class ChatSessionViewModel: ObservableObject {
       resolveRepliesIfNeeded(for: loadResult.rows)
       refreshReadReceiptsIfNeeded(for: loadResult.messages)
       syncReadState(for: [])
-      if let lastId = insertedRows.last?.id ?? loadResult.rows.last?.id {
+      if let lastId = insertedRows.last?.uiID ?? loadResult.rows.last?.uiID {
         if shouldStickToBottom {
           clearPendingNewMessageIds()
           state.newMessageIndicator = nil
@@ -8393,7 +8946,8 @@ public final class ChatSessionViewModel: ObservableObject {
       return []
     }
 
-    let target = makeExplicitAnchorTarget(messageId: loadedId)
+    let target = makeExplicitAnchorTarget(messageId: loadedId,
+                                           sourceRow: presentedRows.first { $0.uiID == loadedId })
     var nextState = state
     nextState.rows = presentedRows
     nextState.isLoadingOlder = false
@@ -8404,11 +8958,20 @@ public final class ChatSessionViewModel: ObservableObject {
     nextState.newestAnchorMessageId = newestAnchorMessageId ?? presentedRows.last?.id
     nextState.timelineScrollTarget = target
     nextState.timelinePresentationGeneration += 1
+    if presentationOwnership.owner != nil {
+      nextState.pendingConfirmation = nil
+      nextState.pendingActionPresentation = nil
+      nextState.legacyPendingPresentationTargets = nil
+    }
     nextState.phase = presentedRows.isEmpty ? .empty : .loaded
     if let toast {
       nextState.toast = toast
     }
     state = nextState
+    finishLatestExplicitAnchorIfNeeded(
+      messageId: loadedId,
+      hasMoreNewer: hasMoreNewer
+    )
     refreshTopMessage()
 
     self.oldestHistoryAnchorMessage = historyAnchorMessage(
@@ -8423,7 +8986,7 @@ public final class ChatSessionViewModel: ObservableObject {
     refreshContactDisplayInfosIfNeeded(for: presentedRows)
     refreshTeamMemberDisplayInfosIfNeeded(for: presentedRows)
     NEChatSwiftUILogger.log(
-      "messageJump focusedPresentation commit generation=\(nextState.timelinePresentationGeneration) historyGeneration=\(historyGeneration) rows=\(presentedRows.count) target=\(target.id) messageId=\(target.messageId) oldest=\(nextState.oldestAnchorMessageId ?? "nil") newest=\(nextState.newestAnchorMessageId ?? "nil") topBanner=\(state.topMessage?.id ?? "nil")"
+      "messageJump focusedPresentation commit generation=\(nextState.timelinePresentationGeneration) historyGeneration=\(historyGeneration) rows=\(presentedRows.count) target=\(target.id) messageId=\(target.uiMessageID) oldest=\(nextState.oldestAnchorMessageId ?? "nil") newest=\(nextState.newestAnchorMessageId ?? "nil") topBanner=\(state.topMessage?.id ?? "nil")"
     )
     startPendingReplyAttachmentDownloadIfReady(matching: targetRow)
     return presentedRows
@@ -8461,7 +9024,10 @@ public final class ChatSessionViewModel: ObservableObject {
 
   private func loadedRowId(matching row: MessageRowState,
                            in rows: [MessageRowState]) -> String? {
-    rows.first { existing in
+    if presentationOwnership.owner != nil {
+      return rows.first { sameLoadedMessage($0, row) }?.uiID
+    }
+    return rows.first { existing in
       if existing.id == row.id || existing.serverId == row.id {
         return true
       }
@@ -8480,7 +9046,7 @@ public final class ChatSessionViewModel: ObservableObject {
     }
 
     for message in messages where isCurrentMessage(message) {
-      pendingReadSyncMessagesById[ChatMessageMapper.stableMessageId(for: message)] = message
+      pendingReadSyncMessagesById[readBufferKey(for: message)] = message
     }
     pendingConversationReadSync = pendingConversationReadSync || shouldSyncConversationRead
     schedulePendingReadSync()
@@ -8513,6 +9079,18 @@ public final class ChatSessionViewModel: ObservableObject {
         )
       }
     }
+  }
+
+  private func setCurrentConversation(_ conversationId: String) {
+    let error: NSError?
+    if IMKitClient.instance.isV2CloudConversationEnabled {
+      error = ConversationRepo.shared.setCurrentConversation(conversationId)
+    } else {
+      error = LocalConversationRepo.shared.setCurrentConversation(conversationId)
+    }
+    NEChatSwiftUILogger.log(
+      "setCurrentConversation conversationId=\(conversationId) error=\(error?.code ?? 0)"
+    )
   }
 
   private func flushPendingReadStateBeforePageExit() {
@@ -8704,8 +9282,14 @@ public final class ChatSessionViewModel: ObservableObject {
     }
 
     let targetIds = Set(currentMessages.map(ChatMessageMapper.stableMessageId(for:)))
+    let identities = currentMessages.map(ChatSDKMessageIdentity.init(message:))
     let targetRows = state.rows.filter { row in
-      targetIds.contains(row.id) || row.serverId.map(targetIds.contains) == true
+      if presentationOwnership.owner != nil {
+        return row.sourceProvenance.identity.map { source in
+          identities.contains(where: source.matchesVisibleIdentity)
+        } == true
+      }
+      return targetIds.contains(row.id) || row.serverId.map(targetIds.contains) == true
     }
     let request = ChatReadReceiptStateLoadRequest(
       conversationId: context.conversationId,
@@ -8739,7 +9323,7 @@ public final class ChatSessionViewModel: ObservableObject {
 
     for row in rows {
       guard let readReceipt = row.readReceipt,
-            let index = indexOfRow(matching: row.id),
+            let index = indexOfRow(matching: row.uiID),
             shouldApplyReadReceipt(to: state.rows[index]) else {
         continue
       }
@@ -8866,7 +9450,7 @@ public final class ChatSessionViewModel: ObservableObject {
     guard let id, !id.isEmpty else {
       return nil
     }
-    return messageContextById[id]
+    return messageContextById[.legacy(id)]
   }
 
   private func historyAnchorMessage(_ preferredMessage: V2NIMMessage?,
@@ -8890,13 +9474,17 @@ public final class ChatSessionViewModel: ObservableObject {
   }
 
   private func messageContextMessage(for row: MessageRowState) -> V2NIMMessage? {
-    if let message = messageContextById[row.id] ??
-      row.serverId.flatMap({ messageContextById[$0] }) {
+    if presentationOwnership.owner != nil, row.sourceProvenance.identity != nil {
+      return exactMessageContext(for: row)
+    }
+    if row.presentationIdentity != nil { return nil }
+    if let message = messageContextById[.legacy(row.id)] ??
+      row.serverId.flatMap({ messageContextById[.legacy($0)] }) {
       return message
     }
     let rowIds = messageIds(for: row)
     for id in rowIds {
-      if let message = messageContextById[id] {
+      if let message = messageContextById[.legacy(id)] {
         return message
       }
     }
@@ -8977,9 +9565,9 @@ public final class ChatSessionViewModel: ObservableObject {
     _ = refreshConsistentSenderDisplayInfos()
     pruneMessageContext()
     refreshAnchors()
-    refreshContactDisplayInfosIfNeeded(for: uniqueRows)
-    refreshTeamMemberDisplayInfosIfNeeded(for: uniqueRows)
-    return displayReadyRows
+      refreshContactDisplayInfosIfNeeded(for: uniqueRows)
+      refreshTeamMemberDisplayInfosIfNeeded(for: uniqueRows)
+      return displayReadyRows
   }
 
   private func shouldSortRowsAfterMerge(_ rows: [MessageRowState],
@@ -9011,7 +9599,7 @@ public final class ChatSessionViewModel: ObservableObject {
           state.rows.isEmpty else {
       return nil
     }
-    return rows.last?.id
+    return rows.last?.uiID
   }
 
   private func restorePrependAnchorIfNeeded() {
@@ -9024,7 +9612,7 @@ public final class ChatSessionViewModel: ObservableObject {
 
     let insertedCount = pendingPrependLoadedCount
     let restoredIndex = max(0, anchorIndex - (insertedCount > 0 ? 1 : 0))
-    let scrollId = state.rows[restoredIndex].id
+    let scrollId = state.rows[restoredIndex].uiID
     NEChatSwiftUILogger.log(
       "history prepend anchor retained id=\(scrollId) anchorId=\(anchorId) anchorIndex=\(anchorIndex) restoredIndex=\(restoredIndex) rows=\(state.rows.count) inserted=\(insertedCount) tail=\(pendingPrependLoadedTailId ?? "nil")"
     )
@@ -9083,9 +9671,9 @@ public final class ChatSessionViewModel: ObservableObject {
   private func replaceOrInsert(row: MessageRowState, replacing pendingId: String?) {
     let incomingRow = applyingDisplayCaches(to: row)
     if let pendingId,
-       let pendingIndex = state.rows.firstIndex(where: { $0.id == pendingId }) {
+       let pendingIndex = state.rows.firstIndex(where: { $0.uiID == pendingId }) {
       if let existingIndex = state.rows.firstIndex(where: { existing in
-        existing.id != pendingId && sameMessage(existing, incomingRow)
+        existing.uiID != pendingId && sameMessage(existing, incomingRow)
       }) {
         state.rows[existingIndex] = preservingTransientMessageState(from: state.rows[existingIndex], into: incomingRow)
         state.rows.remove(at: pendingIndex)
@@ -9108,10 +9696,14 @@ public final class ChatSessionViewModel: ObservableObject {
       currentAccountId: currentAccountProvider(),
       imageThumbSize: config.imageThumbSize
     )
-    return applyingOutgoingTextPresentation(
+    let presented = applyingOutgoingTextPresentation(
       to: row,
       aliases: newMessageAliases(for: message).union(messageIds(for: row))
     )
+    if let owner = presentationOwnership.owner {
+      return projectedRow(presented, owner: owner, existing: state.rows)
+    }
+    return presented
   }
 
   private func applyingConfig(to row: MessageRowState) -> MessageRowState {
@@ -9142,6 +9734,12 @@ public final class ChatSessionViewModel: ObservableObject {
     next = applyingKnownSenderDisplayInfo(senderDisplayInfoByAccountId, to: next, matching: nil)
     next = applyingPinnedDisplayInfo(to: next)
     next = applyingTeamReadReceiptDisplayState(to: next)
+    if let owner = presentationOwnership.owner {
+      next = projectedRow(next, owner: owner, existing: state.rows)
+      if let message = exactMessageContext(for: next) {
+        messageContextById[.presentation(next.uiID)] = message
+      }
+    }
     return next
   }
 
@@ -9313,7 +9911,34 @@ public final class ChatSessionViewModel: ObservableObject {
     }
   }
 
+  private func readBufferKey(for message: V2NIMMessage) -> String {
+    guard let owner = presentationOwnership.owner else {
+      return ChatMessageMapper.stableMessageId(for: message)
+    }
+    let source = ChatSDKMessageIdentity(message: message)
+    return state.rows.first { $0.sourceProvenance.identity.map(source.matchesVisibleIdentity) == true }?.uiID
+      ?? source.presentationID(occurrenceID: owner.occurrenceID)
+  }
+
+  private func sdkCorrespondenceKeys(clientID: String?, serverID: String?) -> Set<String> {
+    var keys = Set<String>()
+    if let clientID, !clientID.isEmpty {
+      keys.insert("client:" + Data(clientID.utf8).base64EncodedString())
+    }
+    if let serverID, !serverID.isEmpty, serverID != "0" {
+      keys.insert("server:" + Data(serverID.utf8).base64EncodedString())
+    }
+    return keys
+  }
+
   private func messageIds(for row: MessageRowState) -> Set<String> {
+    if presentationOwnership.owner != nil {
+      var ids = Set([row.uiID])
+      if let source = row.sourceProvenance.identity {
+        ids.formUnion(sdkCorrespondenceKeys(clientID: source.clientID, serverID: source.serverID))
+      }
+      return ids
+    }
     var ids = Set([row.id, row.serverId].compactMap(nonEmpty))
     if let stableKey = stableMessageLookupKey(
       conversationId: row.conversationId ?? context.conversationId,
@@ -9328,6 +9953,9 @@ public final class ChatSessionViewModel: ObservableObject {
   private func messageIds(from refer: V2NIMMessageRefer?) -> Set<String> {
     guard refer?.conversationId == context.conversationId else {
       return []
+    }
+    if presentationOwnership.owner != nil {
+      return sdkCorrespondenceKeys(clientID: refer?.messageClientId, serverID: refer?.messageServerId)
     }
     var ids = Set([refer?.messageClientId, refer?.messageServerId].compactMap(nonEmpty))
     if let stableKey = stableMessageLookupKey(
@@ -9498,6 +10126,7 @@ public final class ChatSessionViewModel: ObservableObject {
   private func preservingTransientMessageState(from existing: MessageRowState,
                                                into incoming: MessageRowState) -> MessageRowState {
     var next = incoming
+    if presentationOwnership.owner != nil { next.presentationIdentity = existing.presentationIdentity ?? next.presentationIdentity }
     if nonEmpty(next.avatarName) == nil {
       next.avatarName = nonEmpty(existing.avatarName)
     }
@@ -9703,11 +10332,14 @@ public final class ChatSessionViewModel: ObservableObject {
   }
 
   private func sameLoadedMessage(_ lhs: MessageRowState, _ rhs: MessageRowState) -> Bool {
+    if presentationOwnership.owner != nil {
+      if let left = lhs.sourceProvenance.identity, let right = rhs.sourceProvenance.identity {
+        return left.matchesVisibleIdentity(right)
+      }
+      return lhs.presentationIdentity != nil && lhs.presentationIdentity == rhs.presentationIdentity
+    }
     if lhs.id == rhs.id {
       return true
-    }
-    if lhs.direction == .system || rhs.direction == .system {
-      return false
     }
     guard let lhsServerId = nonEmpty(lhs.serverId),
           let rhsServerId = nonEmpty(rhs.serverId),
@@ -9785,7 +10417,7 @@ public final class ChatSessionViewModel: ObservableObject {
       return nil
     }
     return pendingMediaFingerprints.first { key, value in
-      guard let pendingRow = state.rows.first(where: { $0.id == key }),
+      guard let pendingRow = state.rows.first(where: { $0.uiID == key }),
             isPendingMediaMessage(pendingRow),
             pendingRow.senderId == row.senderId,
             roughlySameTimestamp(pendingRow.timestamp, row.timestamp) else {
@@ -9816,7 +10448,7 @@ public final class ChatSessionViewModel: ObservableObject {
   }
 
   private func updateDeliveryState(for id: String, deliveryState: MessageDeliveryState) {
-    guard let index = state.rows.firstIndex(where: { $0.id == id }) else {
+    guard let index = state.rows.firstIndex(where: { $0.uiID == id }) else {
       return
     }
     state.rows[index].deliveryState = deliveryState
@@ -9825,7 +10457,7 @@ public final class ChatSessionViewModel: ObservableObject {
   private func updateMediaContent(for id: String,
                                   media: MessageMediaState,
                                   kind: ChatMediaPreviewKind) {
-    guard let index = state.rows.firstIndex(where: { $0.id == id }) else {
+    guard let index = state.rows.firstIndex(where: { $0.uiID == id }) else {
       return
     }
     switch kind {
@@ -9859,7 +10491,7 @@ public final class ChatSessionViewModel: ObservableObject {
     guard var path = NEPathUtils.getDirectoryForDocuments(dir: "\(imkitDir)\(directoryName)/") else {
       return nil
     }
-    let message = messageContextById[row.id] ?? row.serverId.flatMap { messageContextById[$0] }
+    let message = messageContextMessage(for: row)
     let attachment = message?.attachment as? V2NIMMessageFileAttachment
     let messageClientId = nonEmpty(message?.messageClientId)
     path += messageClientId ?? downloadFileBaseName(for: row, preferredMessageClientId: true)
@@ -9906,7 +10538,7 @@ public final class ChatSessionViewModel: ObservableObject {
   private func downloadFileBaseName(for row: MessageRowState,
                                     preferredMessageClientId: Bool = false) -> String {
     let messageClientId = preferredMessageClientId
-      ? (messageContextById[row.id] ?? row.serverId.flatMap { messageContextById[$0] })?.messageClientId
+      ? (messageContextMessage(for: row))?.messageClientId
       : nil
     let raw = nonEmpty(messageClientId) ?? (row.id.isEmpty ? UUID().uuidString : row.id)
     let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
@@ -9974,7 +10606,7 @@ public final class ChatSessionViewModel: ObservableObject {
     }
 
     var next = audio
-    guard let message = messageContextById[row.id] ?? row.serverId.flatMap({ messageContextById[$0] }),
+    guard let message = messageContextMessage(for: row),
           let attachment = message.attachment as? V2NIMMessageAudioAttachment else {
       return next
     }
@@ -10005,31 +10637,31 @@ public final class ChatSessionViewModel: ObservableObject {
     guard let filePath = audioDownloadPath(for: row, audio: audio, url: url) else {
       handleAudioPlaybackResult(
         .failure(ChatAudioPlaybackError.unavailable),
-        messageId: row.id,
+        messageId: row.uiID,
         generation: generation,
         requiresLoadedRow: requiresLoadedRow
       )
       return
     }
 
-    updateDeliveryState(for: row.id, deliveryState: .pending(progress: 0))
+    updateDeliveryState(for: row.uiID, deliveryState: .pending(progress: 0))
     resourceDownloader.downloadFile(urlString: url.absoluteString, filePath: filePath, progress: { [weak self] progress in
       Task { @MainActor in
-        self?.updateDeliveryState(for: row.id, deliveryState: .pending(progress: Double(progress) / 100.0))
+        self?.updateDeliveryState(for: row.uiID, deliveryState: .pending(progress: Double(progress) / 100.0))
       }
     }) { [weak self] localPath, error in
       Task { @MainActor in
         guard let self,
               self.audioPlaybackGeneration == generation,
-              !requiresLoadedRow || self.row(id: row.id) != nil else {
+              !requiresLoadedRow || self.state.rows.contains(where: { self.rowMatchesPresentation($0, id: row.uiID) }) else {
           return
         }
 
-        self.updateDeliveryState(for: row.id, deliveryState: .sent)
+        self.updateDeliveryState(for: row.uiID, deliveryState: .sent)
         if let error {
           self.handleAudioPlaybackResult(
             .failure(error),
-            messageId: row.id,
+            messageId: row.uiID,
             generation: generation,
             requiresLoadedRow: requiresLoadedRow
           )
@@ -10038,15 +10670,15 @@ public final class ChatSessionViewModel: ObservableObject {
 
         var downloaded = audio
         downloaded.localPath = localPath ?? filePath
-        self.updateAudioContent(for: row.id, audio: downloaded)
+        self.updateAudioContent(for: row.uiID, audio: downloaded)
         let request = ChatAudioPlaybackRequest(messageId: row.id, audio: downloaded, context: self.context)
-        self.state.audioPlayback = ChatAudioPlaybackState(messageId: row.id, phase: .playing)
-        self.updateAudioPlayingState(messageId: row.id, isPlaying: true)
+        self.state.audioPlayback = self.makeAudioPlaybackState(messageId: row.uiID, phase: .playing)
+        self.updateAudioPlayingState(messageId: row.uiID, isPlaying: true)
         handler.playAudio(request) { [weak self] result in
           Task { @MainActor in
             self?.handleAudioPlaybackResult(
               result,
-              messageId: row.id,
+              messageId: row.uiID,
               generation: generation,
               requiresLoadedRow: requiresLoadedRow
             )
@@ -10057,7 +10689,7 @@ public final class ChatSessionViewModel: ObservableObject {
   }
 
   private func updateAudioContent(for id: String, audio: MessageAudioState) {
-    guard let index = state.rows.firstIndex(where: { $0.id == id || $0.serverId == id }) else {
+    guard let index = state.rows.firstIndex(where: { rowMatchesPresentation($0, id: id) }) else {
       return
     }
     state.rows[index].content = .audio(audio)
@@ -10091,17 +10723,18 @@ public final class ChatSessionViewModel: ObservableObject {
       clearPendingBottomScrollTargetBeforeExplicitAnchor()
     }
     scrollTargetSequence += 1
-    let target = ChatTimelineScrollTarget(
-      messageId: messageId,
+    var target = ChatTimelineScrollTarget(
+      messageId: row(id: messageId)?.id ?? messageId,
       anchor: anchor,
       sequence: scrollTargetSequence,
       animated: animated,
       reason: reason,
       scopeId: scrollTargetScopeId
     )
+    target.presentationMessageID = row(id: messageId)?.presentationIdentity
     setTimelineScrollTarget(target)
     NEChatSwiftUILogger.log(
-      "chatAction scrollRequest set targetId=\(target.id) messageId=\(target.messageId) anchor=\(target.anchor.rawValue) reason=\(target.reason.rawValue) animated=\(target.animated) ageMs=\(target.ageMilliseconds)"
+      "chatAction scrollRequest set targetId=\(target.id) messageId=\(target.uiMessageID) anchor=\(target.anchor.rawValue) reason=\(target.reason.rawValue) animated=\(target.animated) ageMs=\(target.ageMilliseconds)"
     )
     if reason == .prependRestore {
       schedulePrependRestoreScrollTargetFallback(target.id)
@@ -10120,18 +10753,20 @@ public final class ChatSessionViewModel: ObservableObject {
     )
   }
 
-  private func requestInitialLatestScrollTarget(to messageId: String) {
+  private func requestInitialLatestScrollTarget(to messageId: String, sourceRow: MessageRowState? = nil) {
     shouldScrollToLatestAfterReload = false
     isProgrammaticallyScrollingToLatest = true
     scrollTargetSequence += 1
-    let target = ChatTimelineScrollTarget(
-      messageId: messageId,
+    let resolved = sourceRow ?? row(id: messageId)
+    var target = ChatTimelineScrollTarget(
+      messageId: resolved?.id ?? messageId,
       anchor: .bottom,
       sequence: scrollTargetSequence,
       animated: false,
       reason: .initialLatest,
       scopeId: scrollTargetScopeId
     )
+    target.presentationMessageID = resolved?.presentationIdentity
     setTimelineScrollTarget(target)
     scheduleInitialLatestScrollTargetFallback(target.id)
   }
@@ -10182,7 +10817,7 @@ public final class ChatSessionViewModel: ObservableObject {
     guard let lastRow = state.rows.last else {
       return false
     }
-    return lastRow.id == messageId || lastRow.serverId == messageId
+    return rowMatchesPresentation(lastRow, id: messageId)
   }
 
   private func markTimelineAwayFromLatestForProgrammaticScroll() {
@@ -10201,7 +10836,7 @@ public final class ChatSessionViewModel: ObservableObject {
   }
 
   private func clearNewMessageIndicatorAndScrollToLatest() {
-    if let lastId = state.rows.last?.id {
+    if let lastId = state.rows.last?.uiID {
       beginTimelineBottomPinning()
       requestTimelineScroll(to: lastId, anchor: .bottom, animated: false, reason: .jumpToLatest)
     }
@@ -10213,7 +10848,7 @@ public final class ChatSessionViewModel: ObservableObject {
       cancelTimelineBottomPinning()
       return
     }
-    guard let lastId = state.rows.last?.id else {
+    guard let lastId = state.rows.last?.uiID else {
       return
     }
     beginTimelineBottomPinning()
@@ -10221,12 +10856,12 @@ public final class ChatSessionViewModel: ObservableObject {
   }
 
   private func requestScrollToLatestAfterOutgoingSend(preferredMessageId: String) {
-    let targetId = state.rows.last?.id ?? preferredMessageId
+    let targetId = state.rows.last?.uiID ?? preferredMessageId
     requestTimelineScroll(to: targetId, anchor: .bottom)
   }
 
   private func requestScrollToLatestAfterInsertedSendFailureTip(preferredMessageId: String) {
-    let targetId = state.rows.last?.id ?? preferredMessageId
+    let targetId = state.rows.last?.uiID ?? preferredMessageId
     beginTimelineBottomPinning()
     requestTimelineScroll(
       to: targetId,
@@ -10257,6 +10892,17 @@ public final class ChatSessionViewModel: ObservableObject {
     }
   }
 
+  /// A user scroll must end the temporary bottom pin. Otherwise the pin keeps
+  /// re-scrolling while the user is reading, and the dropped `false` bottom
+  /// reports leave the state believing it is still pinned.
+  func timelineUserDidInteract() {
+    guard state.keepsTimelineBottomPinned else { return }
+    NEChatSwiftUILogger.log(
+      "chatAction bottomPin cancel reason=userInteraction rows=\(state.rows.count) target=\(state.timelineScrollTarget?.id ?? "nil")"
+    )
+    cancelTimelineBottomPinning()
+  }
+
   private func cancelTimelineBottomPinning() {
     timelineBottomPinGeneration += 1
     state.keepsTimelineBottomPinned = false
@@ -10268,9 +10914,9 @@ public final class ChatSessionViewModel: ObservableObject {
   private func clearNewMessageIndicatorIfNeeded(afterConsuming target: ChatTimelineScrollTarget?) {
     guard let target,
           target.anchor == .bottom,
-          target.messageId == state.rows.last?.id else {
+          target.uiMessageID == state.rows.last?.uiID else {
       NEChatSwiftUILogger.log(
-        "chatAction jumpDown consumeClear skip target=\(target?.id ?? "nil") reason=\(target?.reason.rawValue ?? "nil") messageId=\(target?.messageId ?? "nil") last=\(state.rows.last?.id ?? "nil") anchor=\(target?.anchor.rawValue ?? "nil") bottomVisible=\(isTimelineBottomVisible) indicator=\(state.newMessageIndicator?.count.description ?? "nil")"
+        "chatAction jumpDown consumeClear skip target=\(target?.id ?? "nil") reason=\(target?.reason.rawValue ?? "nil") messageId=\(target?.messageId ?? "nil") last=\(state.rows.last?.uiID ?? "nil") anchor=\(target?.anchor.rawValue ?? "nil") bottomVisible=\(isTimelineBottomVisible) indicator=\(state.newMessageIndicator?.count.description ?? "nil")"
       )
       return
     }
@@ -10323,7 +10969,7 @@ public final class ChatSessionViewModel: ObservableObject {
   }
 
   private func updateContent(for id: String, content: MessageContentState) {
-    guard let index = state.rows.firstIndex(where: { $0.id == id || $0.serverId == id }) else {
+    guard let index = state.rows.firstIndex(where: { rowMatchesPresentation($0, id: id) }) else {
       return
     }
     state.rows[index].content = content
@@ -10332,10 +10978,14 @@ public final class ChatSessionViewModel: ObservableObject {
   private func applyRevokeResult(id: String, row: MessageRowState?) {
     let wasAtBottom = isTimelineBottomVisible && !isHistoryContextActive
     clearTeamTopMessageIfRevoked(
-      ids: Set([id, row?.id, row?.serverId].compactMap(nonEmpty))
+      ids: presentationOwnership.owner == nil
+        ? Set([id, row?.id, row?.serverId].compactMap(nonEmpty))
+        : Set([id]).union(row.map(messageIds(for:)) ?? [])
     )
     guard IMKitConfigCenter.shared.enableInsertLocalMsgWhenRevoke else {
-      removeRows(ids: Set([id, row?.id, row?.serverId].compactMap { $0 }))
+      removeRows(ids: presentationOwnership.owner == nil
+        ? Set([id, row?.id, row?.serverId].compactMap { $0 })
+        : Set([id]).union(row.map(messageIds(for:)) ?? []))
       keepTimelineAtBottomAfterRevokeIfNeeded(wasAtBottom: wasAtBottom)
       return
     }
@@ -10344,7 +10994,9 @@ public final class ChatSessionViewModel: ObservableObject {
       row.reply = nil
       upsertRows([row])
       applyRevokeContent(
-        ids: Set([id, row.id, row.serverId].compactMap { $0 }),
+        ids: presentationOwnership.owner == nil
+          ? Set([id, row.id, row.serverId].compactMap { $0 })
+          : Set([id]).union(messageIds(for: row)),
         reedit: row.reedit
       )
     } else {
@@ -10366,7 +11018,9 @@ public final class ChatSessionViewModel: ObservableObject {
 
   private func applyRevokeNotification(ids: MessageRevokeIds,
                                        notification: V2NIMMessageRevokeNotification) {
-    let idSet = Set([ids.clientId, ids.serverId].compactMap { $0 }.filter { !$0.isEmpty })
+    let idSet = presentationOwnership.owner == nil
+      ? Set([ids.clientId, ids.serverId].compactMap { $0 }.filter { !$0.isEmpty })
+      : sdkCorrespondenceKeys(clientID: ids.clientId, serverID: ids.serverId)
     guard !idSet.isEmpty else {
       return
     }
@@ -10388,7 +11042,7 @@ public final class ChatSessionViewModel: ObservableObject {
   }
 
   private func keepTimelineAtBottomAfterRevokeIfNeeded(wasAtBottom: Bool) {
-    guard wasAtBottom, let lastId = state.rows.last?.id else {
+    guard wasAtBottom, let lastId = state.rows.last?.uiID else {
       return
     }
     beginTimelineBottomPinning()
@@ -10402,13 +11056,15 @@ public final class ChatSessionViewModel: ObservableObject {
 
   private func applyRevokeContent(ids: Set<String>, reedit: ChatReeditState?) {
     guard !ids.isEmpty,
-          let index = state.rows.firstIndex(where: { ids.contains($0.id) || $0.serverId.map(ids.contains) == true }) else {
+          let index = state.rows.firstIndex(where: { !messageIds(for: $0).isDisjoint(with: ids) }) else {
       return
     }
 
-    let rowId = state.rows[index].id
-    let voiceToTextIds = Set([rowId, state.rows[index].serverId].compactMap { $0 }).union(ids)
-    for id in voiceToTextIds {
+    let rowId = state.rows[index].uiID
+    let relatedIds = presentationOwnership.owner == nil
+      ? Set([rowId, state.rows[index].serverId].compactMap { $0 }).union(ids)
+      : messageIds(for: state.rows[index]).union(ids)
+    for id in relatedIds {
       voiceToTextRequestIds[id] = nil
     }
     state.rows[index].voiceToText = nil
@@ -10420,7 +11076,7 @@ public final class ChatSessionViewModel: ObservableObject {
       existing: state.rows[index].reedit,
       incoming: reedit
     )
-    clearPinStateAfterRevoke(id: state.rows[index].id)
+    clearPinStateAfterRevoke(id: state.rows[index].uiID)
     markMissingReplies(ids: ids)
     resolveRepliesIfNeeded(for: [state.rows[index]])
   }
@@ -10581,14 +11237,18 @@ public final class ChatSessionViewModel: ObservableObject {
   }
 
   private func row(matching ids: MessageRevokeIds) -> MessageRowState? {
-    state.rows.first { row in
+    if presentationOwnership.owner != nil {
+      let keys = sdkCorrespondenceKeys(clientID: ids.clientId, serverID: ids.serverId)
+      return state.rows.first { !messageIds(for: $0).isDisjoint(with: keys) }
+    }
+    return state.rows.first { row in
       ids.clientId.map { row.id == $0 } == true ||
         ids.serverId.map { row.serverId == $0 } == true
     }
   }
 
   private func clearPinStateAfterRevoke(id: String) {
-    guard let index = state.rows.firstIndex(where: { $0.id == id || $0.serverId == id }) else {
+    guard let index = state.rows.firstIndex(where: { rowMatchesPresentation($0, id: id) }) else {
       return
     }
     pinnedMessageRequestGeneration += 1
@@ -10609,8 +11269,8 @@ public final class ChatSessionViewModel: ObservableObject {
           let topMessage = state.topMessage else {
       return
     }
-    var topMessageIds = Set([topMessage.id].compactMap(nonEmpty))
-    if let topRow = topMessage.row ?? row(id: topMessage.id) {
+    var topMessageIds = Set([topMessage.uiID].compactMap(nonEmpty))
+    if let topRow = topMessage.row ?? row(id: topMessage.uiID) {
       topMessageIds.formUnion(messageIds(for: topRow))
     }
     guard !topMessageIds.isDisjoint(with: ids) else {
@@ -10624,7 +11284,7 @@ public final class ChatSessionViewModel: ObservableObject {
     if let replyMessage {
       cacheMessageContext([replyMessage])
     }
-    guard let index = state.rows.firstIndex(where: { $0.id == id || $0.serverId == id }),
+    guard let index = state.rows.firstIndex(where: { rowMatchesPresentation($0, id: id) }),
           let pendingReply = replyForResolution(in: state.rows[index]) else {
       return
     }
@@ -10642,12 +11302,12 @@ public final class ChatSessionViewModel: ObservableObject {
   private func resolveRepliesIfNeeded(for rows: [MessageRowState]) {
     for row in rows {
       guard let reply = replyForResolution(in: row),
-            replyResolutionRequestIds[row.id] == nil else {
+            replyResolutionRequestIds[row.uiID] == nil else {
         continue
       }
 
       if let localRow = findResolvedReplyRow(for: reply) {
-        updateReplyFromRow(for: row.id, replyRow: localRow)
+        updateReplyFromRow(for: row.uiID, replyRow: localRow)
         continue
       }
 
@@ -10662,24 +11322,29 @@ public final class ChatSessionViewModel: ObservableObject {
         createTime: reply.createTime
       )
       let requestId = UUID()
-      replyResolutionRequestIds[row.id] = requestId
+      replyResolutionRequestIds[row.uiID] = requestId
       ChatRepo.shared.findReplyMessage(reference: reference) { [weak self] replyMessage, _ in
         Task { @MainActor in
           guard let self,
-                self.replyResolutionRequestIds[row.id] == requestId,
-                self.row(id: row.id) != nil else {
+                self.replyResolutionRequestIds[row.uiID] == requestId,
+                self.row(id: row.uiID) != nil else {
             return
           }
-          self.replyResolutionRequestIds[row.id] = nil
-          self.updateReply(for: row.id, replyMessage: replyMessage)
+          self.replyResolutionRequestIds[row.uiID] = nil
+          self.updateReply(for: row.uiID, replyMessage: replyMessage)
         }
       }
     }
   }
 
   private func findResolvedReplyRow(for reply: MessageReplyState) -> MessageRowState? {
-    state.rows.first { row in
-      if let messageClientId = reply.messageClientId, row.id == messageClientId {
+    if presentationOwnership.owner != nil {
+      let keys = sdkCorrespondenceKeys(clientID: reply.messageClientId, serverID: reply.messageServerId)
+      return state.rows.first { !messageIds(for: $0).isDisjoint(with: keys) }
+    }
+    return state.rows.first { row in
+      if let messageClientId = reply.messageClientId,
+         (presentationOwnership.owner == nil ? row.id : row.sourceProvenance.identity?.clientID) == messageClientId {
         return true
       }
       if let messageServerId = reply.messageServerId, row.serverId == messageServerId {
@@ -10690,7 +11355,7 @@ public final class ChatSessionViewModel: ObservableObject {
   }
 
   private func updateReplyFromRow(for id: String, replyRow: MessageRowState) {
-    guard let index = state.rows.firstIndex(where: { $0.id == id || $0.serverId == id }),
+    guard let index = state.rows.firstIndex(where: { rowMatchesPresentation($0, id: id) }),
           var reply = replyForResolution(in: state.rows[index]) else {
       return
     }
@@ -10732,7 +11397,7 @@ public final class ChatSessionViewModel: ObservableObject {
       reedit.reply = reply
       state.rows[index].reedit = reedit
     }
-    syncInputReplyIfNeeded(reply, sourceRowId: state.rows[index].id)
+    syncInputReplyIfNeeded(reply, sourceRowId: state.rows[index].uiID)
   }
 
   private func syncInputReplyIfNeeded(_ reply: MessageReplyState,
@@ -10756,7 +11421,7 @@ public final class ChatSessionViewModel: ObservableObject {
                               operatorId: String? = nil) {
     let ids = messageIdsForRowLookup(id)
     setPinnedDisplayInfo(for: ids, operatorId: operatorId, isPinned: isPinned)
-    guard let index = state.rows.firstIndex(where: { ids.contains($0.id) || $0.serverId.map(ids.contains) == true }) else {
+    guard let index = state.rows.firstIndex(where: { !messageIds(for: $0).isDisjoint(with: ids) }) else {
       return
     }
     state.rows[index].isPinned = isPinned
@@ -10770,13 +11435,17 @@ public final class ChatSessionViewModel: ObservableObject {
 
   private func messageIdsForRowLookup(_ id: String) -> Set<String> {
     var ids = Set([id])
+    if presentationOwnership.owner != nil {
+      if let row = row(id: id) { ids.formUnion(messageIds(for: row)) }
+      return ids
+    }
     if let row = row(id: id) {
       ids.insert(row.id)
       if let serverId = row.serverId, !serverId.isEmpty {
         ids.insert(serverId)
       }
     }
-    if let message = messageContextById[id] {
+    if let message = messageContextById[.legacy(id)] {
       if let clientId = message.messageClientId, !clientId.isEmpty {
         ids.insert(clientId)
       }
@@ -10920,7 +11589,11 @@ public final class ChatSessionViewModel: ObservableObject {
     }
 
     var existingAliases = Set(pendingNewMessageIds.flatMap(\.aliases))
-    for row in rows where !isPendingNewMessageVisible(row) {
+    for row in rows where
+      !isPendingNewMessageVisible(row) &&
+      (newMessageIndicatorAnchorCutoffTime.map { cutoff in
+        row.timestamp.map { $0 > cutoff } ?? true
+      } ?? true) {
       let aliases = newMessageAliases(for: row)
       guard !aliases.isEmpty,
             existingAliases.isDisjoint(with: aliases) else {
@@ -10937,7 +11610,9 @@ public final class ChatSessionViewModel: ObservableObject {
     }
 
     var existingIds = Set(pendingCurrentMessages().flatMap(newMessageAliases(for:)))
-    for message in messages where isCurrentMessage(message) {
+    for message in messages where
+      isCurrentMessage(message) &&
+      (newMessageIndicatorAnchorCutoffTime.map { message.createTime > $0 } ?? true) {
       let aliases = newMessageAliases(for: message)
       guard !aliases.isEmpty,
             existingIds.isDisjoint(with: aliases) else {
@@ -10994,7 +11669,7 @@ public final class ChatSessionViewModel: ObservableObject {
           return
         }
         setNewMessageIndicator(
-          NewMessageIndicatorState(
+          makeNewMessageIndicator(
             count: pendingNewMessageIds.count,
             firstMessageId: firstMessageId,
             requiresLatestReload: requiresLatestReload || state.newMessageIndicator?.requiresLatestReload == true
@@ -11014,12 +11689,21 @@ public final class ChatSessionViewModel: ObservableObject {
       return
     }
     setNewMessageIndicator(
-      NewMessageIndicatorState(
+      makeNewMessageIndicator(
         count: count,
         firstMessageId: firstMessageId,
         requiresLatestReload: requiresLatestReload || state.newMessageIndicator?.requiresLatestReload == true
       )
     )
+  }
+
+  private func makeNewMessageIndicator(count: Int = 0, firstMessageId: String? = nil,
+                                       requiresLatestReload: Bool = false) -> NewMessageIndicatorState {
+    let target = firstMessageId.flatMap { row(id: $0) }
+    var result = NewMessageIndicatorState(count: count, firstMessageId: target?.id ?? firstMessageId,
+                                         requiresLatestReload: requiresLatestReload)
+    result.firstPresentationID = target?.presentationIdentity
+    return result
   }
 
   private func setNewMessageIndicator(_ indicator: NewMessageIndicatorState?) {
@@ -11073,27 +11757,46 @@ public final class ChatSessionViewModel: ObservableObject {
   private func pendingNewMessagesFromLoadedRows() -> [V2NIMMessage] {
     pendingNewMessageIds.compactMap { item in
       for id in item.aliases {
-        if let message = messageContextById[id] {
+        if let message = messageContextById[.legacy(id)] {
           return message
         }
       }
-      if let message = messageContextById[item.primaryId] {
+      if let message = messageContextById[.legacy(item.primaryId)] {
         return message
       }
       return nil
     }
   }
 
+  private func pendingNewMessageCreateTime(for item: PendingNewMessageItem) -> TimeInterval? {
+    for id in item.aliases {
+      if let message = messageContextById[.legacy(id)] {
+        return message.createTime
+      }
+    }
+    return state.rows.first {
+      !messageIds(for: $0).isDisjoint(with: item.aliases)
+    }?.timestamp
+  }
+
   private func newMessageAliases(for row: MessageRowState) -> Set<String> {
     var aliases = messageIds(for: row)
-    if let message = messageContextById[row.id] ??
-      row.serverId.flatMap({ messageContextById[$0] }) {
+    if let message = messageContextById[.legacy(row.id)] ??
+      row.serverId.flatMap({ messageContextById[.legacy($0)] }) {
       aliases.formUnion(newMessageAliases(for: message))
     }
     return aliases
   }
 
   private func newMessageAliases(for message: V2NIMMessage) -> Set<String> {
+    if let owner = presentationOwnership.owner {
+      let source = ChatSDKMessageIdentity(message: message)
+      var ids = sdkCorrespondenceKeys(clientID: source.clientID, serverID: source.serverID)
+      let uiID = state.rows.first { $0.sourceProvenance.identity.map(source.matchesVisibleIdentity) == true }?.uiID
+        ?? source.presentationID(occurrenceID: owner.occurrenceID)
+      ids.insert(uiID)
+      return ids
+    }
     var aliases = Set([
       nonEmpty(message.messageClientId),
       nonEmpty(message.messageServerId),
@@ -11129,7 +11832,7 @@ public final class ChatSessionViewModel: ObservableObject {
       refreshNewMessageIndicatorState(requiresLatestReload: true)
     } else if !isTimelineBottomVisible {
       setNewMessageIndicator(
-        NewMessageIndicatorState(
+        makeNewMessageIndicator(
           count: 0,
           firstMessageId: state.rows.last?.id,
           requiresLatestReload: true
@@ -11142,6 +11845,9 @@ public final class ChatSessionViewModel: ObservableObject {
     var seenIds = Set<String>()
     return (context.pendingMessages + pendingHistoryNewMessages)
       .filter(isCurrentMessage)
+      .filter { message in
+        newMessageIndicatorAnchorCutoffTime.map { message.createTime > $0 } ?? true
+      }
       .filter { message in
         newMessageAliases(for: message).isDisjoint(with: revokedPendingMessageIds)
       }
@@ -11190,7 +11896,7 @@ public final class ChatSessionViewModel: ObservableObject {
   private func setVoiceToTextState(for id: String,
                                    text: String?,
                                    phase: MessageVoiceToTextPhase) {
-    guard let index = state.rows.firstIndex(where: { $0.id == id || $0.serverId == id }) else {
+    guard let index = state.rows.firstIndex(where: { rowMatchesPresentation($0, id: id) }) else {
       return
     }
 
@@ -11204,7 +11910,7 @@ public final class ChatSessionViewModel: ObservableObject {
   }
 
   private func clearVoiceToTextState(for id: String) {
-    guard let index = state.rows.firstIndex(where: { $0.id == id || $0.serverId == id }) else {
+    guard let index = state.rows.firstIndex(where: { rowMatchesPresentation($0, id: id) }) else {
       return
     }
 
@@ -11218,7 +11924,7 @@ public final class ChatSessionViewModel: ObservableObject {
   private func updateAudioPlayingState(messageId: String, isPlaying: Bool) {
     state.rows = state.rows.map { row in
       var next = row
-      guard next.id == messageId || next.serverId == messageId,
+      guard rowMatchesPresentation(next, id: messageId),
             case var .audio(audio) = next.content else {
         if case var .audio(audio) = next.content {
           audio.isPlaying = false
@@ -11233,14 +11939,14 @@ public final class ChatSessionViewModel: ObservableObject {
   }
 
   private func setAIStreamActionPhase(for id: String, phase: AIStreamActionPhase) {
-    guard let index = state.rows.firstIndex(where: { $0.id == id || $0.serverId == id }) else {
+    guard let index = state.rows.firstIndex(where: { rowMatchesPresentation($0, id: id) }) else {
       return
     }
     state.rows[index].aiStreamActionPhase = phase
   }
 
   private func updateReeditState(for id: String, expired: Bool) {
-    guard let index = state.rows.firstIndex(where: { $0.id == id || $0.serverId == id }),
+    guard let index = state.rows.firstIndex(where: { rowMatchesPresentation($0, id: id) }),
           let reedit = state.rows[index].reedit else {
       return
     }
@@ -11342,7 +12048,7 @@ public final class ChatSessionViewModel: ObservableObject {
     }
     if case .teamTop = state.topMessage?.source,
        let topMessage = state.topMessage,
-       removedIds.contains(topMessage.id) || topMessage.row?.serverId.map(removedIds.contains) == true {
+       !(topMessage.row.map(messageIds(for:)) ?? Set([topMessage.uiID])).isDisjoint(with: removedIds) {
       state.topMessage = nil
     }
     refreshTimeDividers()
@@ -11361,12 +12067,14 @@ public final class ChatSessionViewModel: ObservableObject {
     }
 
     state.rows = state.rows.map { row in
-      guard var reply = row.reply,
-            reply.messageClientId.map(ids.contains) == true ||
-            reply.messageServerId.map(ids.contains) == true else {
+      guard var reply = row.reply else { return row }
+      let replyKeys = presentationOwnership.owner == nil
+        ? Set([reply.messageClientId, reply.messageServerId].compactMap { $0 })
+        : sdkCorrespondenceKeys(clientID: reply.messageClientId, serverID: reply.messageServerId)
+      guard !replyKeys.isDisjoint(with: ids) else {
         return row
       }
-      replyResolutionRequestIds[row.id] = nil
+      replyResolutionRequestIds[row.uiID] = nil
       reply.preview = NEChatUIKitSwiftUIBundle.localized("message_not_found", value: "Message not found")
       reply.resolvedContent = nil
       reply.isResolved = false
@@ -11387,9 +12095,6 @@ public final class ChatSessionViewModel: ObservableObject {
   private func applyInputTextState(text proposedText: String,
                                    mentions: [ChatMentionState]) {
     let text = NECommonTextLimit.limitedUTF16(proposedText, limit: config.maxTextMessageLength)
-    if text != state.input.text {
-      resetInputTranslationAfterSourceTextChange()
-    }
     state.input.text = text
     state.input.mentions = validatedMentions(mentions, in: text)
     state.input.mentionedAccountIds = Set(state.input.mentions.map(\.accountId))
@@ -11402,19 +12107,6 @@ public final class ChatSessionViewModel: ObservableObject {
     } else {
       updateInputSendEnabledState()
     }
-  }
-
-  private func resetInputTranslationAfterSourceTextChange() {
-    guard var inputTranslation = state.inputTranslation else {
-      return
-    }
-    inputTranslationRequestId = nil
-    inputTranslationBatch = nil
-    translatedInputMentions.removeAll()
-    inputTranslation.phase = .idle
-    inputTranslation.translatedText = ""
-    inputTranslation.requestId = nil
-    state.inputTranslation = inputTranslation
   }
 
   private func updateInputSendEnabledState() {
@@ -11797,8 +12489,17 @@ public final class ChatSessionViewModel: ObservableObject {
   }
 
   private func refreshAnchors() {
-    state.oldestAnchorMessageId = state.rows.first?.id
-    state.newestAnchorMessageId = state.rows.last?.id
+    if presentationOwnership.owner != nil {
+      var next = state
+      next.oldestAnchorMessageId = next.rows.first?.id
+      next.newestAnchorMessageId = next.rows.last?.id
+      next.oldestPresentationAnchorID = next.rows.first?.presentationIdentity
+      next.newestPresentationAnchorID = next.rows.last?.presentationIdentity
+      state = next
+    } else {
+      state.oldestAnchorMessageId = state.rows.first?.id
+      state.newestAnchorMessageId = state.rows.last?.id
+    }
   }
 
   private func refreshTimeDividers(around changedRange: Range<Int>? = nil) {
@@ -11870,13 +12571,21 @@ public final class ChatSessionViewModel: ObservableObject {
   private func isCurrentMessage(_ message: V2NIMMessage) -> Bool {
     switch context.kind {
     case .topic, .botSubSession:
-      if let topic = context.topic {
+      // The route context is immutable, while a newly-created topic is
+      // resolved asynchronously and stored in currentTopic. Always filter
+      // against the latest topic to keep messages isolated when the user
+      // switches between sub-sessions during an in-flight send.
+      if let topic = currentTopic ?? context.topic {
         return message.conversationId == context.conversationId &&
           message.topicRefer?.conversationId == context.conversationId &&
           message.topicRefer?.topicId == topic.topicId &&
           message.topicRefer?.createTime == topic.createTime
       }
-      return message.conversationId == context.conversationId
+      // A topic-less route is the initial empty state. Root/P2P messages may
+      // still be shown there, but a message carrying a topic reference belongs
+      // to a different (or not-yet-resolved) sub-session and must be ignored.
+      return message.conversationId == context.conversationId &&
+        message.topicRefer == nil
     default:
       return message.conversationId == context.conversationId
     }

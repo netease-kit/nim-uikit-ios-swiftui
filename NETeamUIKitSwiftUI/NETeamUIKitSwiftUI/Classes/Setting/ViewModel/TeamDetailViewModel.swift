@@ -71,13 +71,25 @@ public final class TeamDetailViewModel: ObservableObject {
   }
 
   public func primaryAction(onOpenTeamChat: ((String) -> Void)? = nil) {
+    primaryAction(onOpenTeamChat: onOpenTeamChat, beginPresentation: nil,
+                  mayHandleResult: nil, didFinish: nil)
+  }
+
+  func primaryAction(onOpenTeamChat: ((String) -> Void)?,
+                     beginPresentation: (() -> Bool)?,
+                     mayHandleResult: (() -> Bool)?,
+                     didFinish: (() -> Void)?) {
     guard let snapshot = state.snapshot else {
+      didFinish?()
       return
     }
     if snapshot.isJoined {
+      defer { didFinish?() }
+      guard beginPresentation?() != false, mayHandleResult?() != false else { return }
       openTeamChat(snapshot.conversationId, handler: onOpenTeamChat)
     } else {
-      applyJoin(onOpenTeamChat: onOpenTeamChat)
+      applyJoin(onOpenTeamChat: onOpenTeamChat, beginPresentation: beginPresentation,
+                mayHandleResult: mayHandleResult, didFinish: didFinish)
     }
   }
 
@@ -85,23 +97,31 @@ public final class TeamDetailViewModel: ObservableObject {
     state.toast = nil
   }
 
-  private func applyJoin(onOpenTeamChat: ((String) -> Void)?) {
+  private func applyJoin(onOpenTeamChat: ((String) -> Void)?,
+                         beginPresentation: (() -> Bool)?,
+                         mayHandleResult: (() -> Bool)?,
+                         didFinish: (() -> Void)?) {
     guard !state.isApplying else {
+      didFinish?()
       return
     }
     guard ensureNetworkForMutation() else {
+      didFinish?()
       return
     }
+    guard beginPresentation?() != false else { didFinish?(); return }
     state.isApplying = true
     let generation = UUID()
     applyGeneration = generation
 
     teamRepo.applyJoinSwiftUITeam(teamId: teamId, teamType: teamType) { [weak self] result, error in
       Task { @MainActor in
+        defer { didFinish?() }
         guard let self, self.applyGeneration == generation else {
           return
         }
         self.state.isApplying = false
+        guard mayHandleResult?() != false else { return }
         if let error {
           let message = self.message(for: error)
           self.state.toast = NETeamToastState(message: message, style: .error)
@@ -116,6 +136,11 @@ public final class TeamDetailViewModel: ObservableObject {
             style: .success
           )
         case .none:
+          self.state.toast = NETeamToastState(
+            message: NETeamUIKitSwiftUIBundle.localized(NETeamLocalizableKey.failedOperation, value: "Operation failed"),
+            style: .error
+          )
+        @unknown default:
           self.state.toast = NETeamToastState(
             message: NETeamUIKitSwiftUIBundle.localized(NETeamLocalizableKey.failedOperation, value: "Operation failed"),
             style: .error

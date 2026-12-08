@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 import Foundation
+import NEBaseUIKitSwiftUI
 
 public struct ChatP2PDiscussSelectionRequest: Equatable {
   public var peerAccountId: String
@@ -38,4 +39,16 @@ public struct ChatP2PDiscussSelectionResult: Equatable {
 public protocol ChatP2PDiscussSelectionHandling {
   func selectDiscussMembers(request: ChatP2PDiscussSelectionRequest,
                             completion: @escaping (Result<ChatP2PDiscussSelectionResult, Error>) -> Void)
+}
+
+/// Optional UI capability. The original selection protocol remains unchanged.
+public protocol ChatP2PDiscussOwnedSelectionHandling: ChatP2PDiscussSelectionHandling {
+  @MainActor
+  func selectDiscussMembers(request: ChatP2PDiscussSelectionRequest,
+                            source: NEAdaptivePresentationSource,
+                            pageOccurrenceID: UUID,
+                            completion: @escaping (Result<ChatP2PDiscussSelectionResult, Error>) -> Void)
+
+  @MainActor
+  func cancelDiscussMembers(pageOccurrenceID: UUID)
 }

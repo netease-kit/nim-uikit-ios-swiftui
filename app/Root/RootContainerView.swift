@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 import NEAISearchKitSwiftUI
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import SwiftUI
 import UIKit
 

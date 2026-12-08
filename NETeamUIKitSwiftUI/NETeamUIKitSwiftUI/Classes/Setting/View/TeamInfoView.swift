@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 import NEChatKit
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import SwiftUI
 
 public struct TeamInfoView: View {
@@ -46,7 +46,7 @@ public struct TeamInfoView: View {
       viewModel.refreshIfNeeded()
     }
     .navigationDestination(isPresented: pushedRouteIsPresentedBinding) {
-      pushedRouteDestination
+      pushedRouteDestination.neAdaptiveChildNavigationPage()
     }
     .onChange(of: viewModel.state.route?.id) { _ in
       syncRoutePresentation()

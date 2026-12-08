@@ -2,7 +2,7 @@ require_relative "../PodConfigs/config_podspec.rb"
 
 Pod::Spec.new do |spec|
   spec.name         = 'NETeamUIKitSwiftUI'
-  spec.version      = YXConfig.imuikit_version
+  spec.version      = YXConfig.swiftui_uikit_version
   spec.summary      = 'Netease XKit IM UIKit - SwiftUI Team Module'
   spec.homepage         = YXConfig.homepage
   spec.license          = YXConfig.license
@@ -15,5 +15,5 @@ Pod::Spec.new do |spec|
   YXConfig.pod_target_xcconfig(spec)
 
   spec.dependency 'NEChatKit'
-  spec.dependency 'NECommonUIKitSwiftUI'
+  spec.dependency 'NEBaseUIKitSwiftUI'
 end

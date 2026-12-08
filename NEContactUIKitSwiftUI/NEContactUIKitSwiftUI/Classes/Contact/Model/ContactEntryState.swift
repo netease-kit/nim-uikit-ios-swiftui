@@ -168,3 +168,15 @@ public struct NECommonToast: Identifiable, Equatable {
     self.message = message
   }
 }
+
+extension ContactEntryState {
+  /// 只有通讯录顶部的跳转型入口才有右侧箭头（对应 Swift 的 ContactOthers）。
+  /// 列表行（好友、群聊列表等）与 Swift 一样不带箭头。
+  public var showsDisclosure: Bool {
+    guard id.hasPrefix("header.") else { return false }
+    switch kind {
+    case .validation, .blackList, .team, .aiRobot, .aiUser: return true
+    case .header, .friend: return false
+    }
+  }
+}

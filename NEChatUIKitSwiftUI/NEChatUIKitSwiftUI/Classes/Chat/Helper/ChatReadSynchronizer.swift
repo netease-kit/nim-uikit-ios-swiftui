@@ -73,18 +73,16 @@ public final class NEChatKitReadSynchronizer: ChatReadSynchronizing {
 
     let group = DispatchGroup()
     let lock = NSLock()
-    var readTime: TimeInterval?
     var firstError: Error?
     var markedMessageIds = [String]()
     var didClearUnread = false
 
     if request.shouldSyncConversationRead {
       group.enter()
-      clearUnreadAndMarkConversationRead(conversationId: request.context.conversationId) { result in
+      clearUnreadCount(conversationId: request.context.conversationId) { result in
         lock.lock()
         switch result {
-        case .success(let time):
-          readTime = time
+        case .success:
           didClearUnread = true
         case .failure(let error):
           firstError = firstError ?? error
@@ -96,7 +94,7 @@ public final class NEChatKitReadSynchronizer: ChatReadSynchronizing {
 
     let messagesToMark = messagesNeedingReadReceipt(from: request)
     switch request.context.kind {
-    case .p2p:
+    case .p2p, .botSubSession, .topic:
       if let message = newestP2PMessage(from: messagesToMark) {
         group.enter()
         chatRepo.markP2PMessageRead(message: message) { error in
@@ -125,13 +123,12 @@ public final class NEChatKitReadSynchronizer: ChatReadSynchronizing {
           group.leave()
         }
       }
-    case .botSubSession, .topic, .history:
+    case .history:
       break
     }
 
     group.notify(queue: .main) {
       let result = ChatReadSyncResult(
-        readTime: readTime,
         markedMessageIds: markedMessageIds,
         didClearUnread: didClearUnread
       )
@@ -143,62 +140,24 @@ public final class NEChatKitReadSynchronizer: ChatReadSynchronizing {
     }
   }
 
-  private func clearUnreadAndMarkConversationRead(conversationId: String,
-                                                  completion: @escaping (Result<TimeInterval?, Error>) -> Void) {
-    let group = DispatchGroup()
-    let lock = NSLock()
-    var readTime: TimeInterval?
-    var firstError: Error?
-
+  private func clearUnreadCount(conversationId: String,
+                                completion: @escaping (Result<Void, Error>) -> Void) {
     if isCloudConversationEnabled() == false {
-      group.enter()
       localConversationRepo.clearUnreadCountByIds([conversationId]) { _, error in
-        lock.lock()
         if let error {
-          firstError = firstError ?? error
+          completion(.failure(error))
+        } else {
+          completion(.success(()))
         }
-        lock.unlock()
-        group.leave()
       }
-
-      group.enter()
-      localConversationRepo.markConversationRead(conversationId) { time, error in
-        lock.lock()
-        readTime = time ?? readTime
-        if let error {
-          firstError = firstError ?? error
-        }
-        lock.unlock()
-        group.leave()
-      }
-    } else {
-      group.enter()
-      conversationRepo.clearUnreadCountByIds([conversationId]) { _, error in
-        lock.lock()
-        if let error {
-          firstError = firstError ?? error
-        }
-        lock.unlock()
-        group.leave()
-      }
-
-      group.enter()
-      conversationRepo.markConversationRead(conversationId) { time, error in
-        lock.lock()
-        readTime = time ?? readTime
-        if let error {
-          firstError = firstError ?? error
-        }
-        lock.unlock()
-        group.leave()
-      }
+      return
     }
 
-    group.notify(queue: .main) {
-      if let firstError {
-        completion(.failure(firstError))
+    conversationRepo.clearUnreadCountByIds([conversationId]) { _, error in
+      if let error {
+        completion(.failure(error))
       } else {
-        completion(.success(readTime))
+        completion(.success(()))
       }
     }
   }
@@ -217,13 +176,13 @@ public final class NEChatKitReadSynchronizer: ChatReadSynchronizing {
   private func shouldMarkReadReceipt(for message: V2NIMMessage,
                                      request: ChatReadSyncRequest) -> Bool {
     switch request.context.kind {
-    case .p2p:
+    case .p2p, .botSubSession, .topic:
       return request.isP2PReadReceiptEnabled
     case .team:
       return request.isTeamReadReceiptEnabled &&
         message.messageServerId != nil &&
         message.messageConfig?.readReceiptEnabled == true
-    case .botSubSession, .topic, .history:
+    case .history:
       return false
     }
   }

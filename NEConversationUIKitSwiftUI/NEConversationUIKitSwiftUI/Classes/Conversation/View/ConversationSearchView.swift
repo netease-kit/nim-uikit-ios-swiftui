@@ -2,11 +2,13 @@
 // Use of this source code is governed by a MIT license that can be
 // found in the LICENSE file.
 
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import SwiftUI
 
 public struct ConversationSearchView: View {
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.conversationSearchPresentationActions) private var presentationActions
+  @Environment(\.neAdaptiveUsesContainer) private var usesAdaptiveContainer
   @StateObject private var viewModel: ConversationSearchViewModel
   private let token: ConversationThemeToken
   private let onSelect: (ConversationRouteContext) -> Void
@@ -52,7 +54,7 @@ public struct ConversationSearchView: View {
         }
       )
     ) {
-      Button(NECommonUIKitSwiftUIBundle.localized("sure", fallback: "OK")) {
+      Button(NEBaseUIKitSwiftUIBundle.localized("sure", fallback: "OK")) {
         viewModel.dismissAlert()
       }
     } message: {
@@ -73,7 +75,7 @@ public struct ConversationSearchView: View {
   private var navigationBar: some View {
     NECommonNavigationBarView(
       title: NEConversationUIKitSwiftUIBundle.localized("search", value: "Search"),
-      backAction: { dismiss() },
+      backAction: closeSearch,
       backgroundColor: token.navigationBackground,
       separatorColor: token.rowSeparatorColor,
       showsSeparator: false
@@ -112,19 +114,19 @@ public struct ConversationSearchView: View {
       )
       .neCommonTheme(NEConversationCommonPresentation.searchTheme(for: token))
 
-      Button {
-        dismiss()
-      } label: {
-        Text(NEConversationUIKitSwiftUIBundle.localized("cancel", value: "Cancel"))
-          .font(.system(size: 16))
-          .foregroundColor(token.secondaryTextColor)
-          .frame(width: 56, height: 44)
+      if !migratesFunClose {
+        Button(action: closeSearch) {
+          Text(NEConversationUIKitSwiftUIBundle.localized("cancel", value: "Cancel"))
+            .font(.system(size: 16))
+            .foregroundColor(token.secondaryTextColor)
+            .frame(width: 56, height: 44)
+        }
+        .buttonStyle(.plain)
+        .contentShape(Rectangle())
       }
-      .buttonStyle(.plain)
-      .contentShape(Rectangle())
     }
-    .padding(.leading, 8)
-    .padding(.trailing, 5)
+    .padding(.leading, migratesFunClose ? 12 : 8)
+    .padding(.trailing, migratesFunClose ? 12 : 5)
     .padding(.top, 12)
     .padding(.bottom, 12)
     .background(token.pageBackground)
@@ -166,7 +168,7 @@ public struct ConversationSearchView: View {
                 ForEach(section.rows) { row in
                   ConversationSearchRowView(row: row, token: token)
                     .onTapGesture {
-                      viewModel.select(row, completion: onSelect)
+                      selectRow(row)
                     }
                     .overlay(alignment: .bottom) {
                       Rectangle()
@@ -181,10 +183,28 @@ public struct ConversationSearchView: View {
             }
           }
         }
+        .id(viewModel.query.trimmingCharacters(in: .whitespacesAndNewlines))
         .scrollDismissesKeyboard(.immediately)
         .background(token.pageBackground)
       }
     }
+  }
+
+  private var migratesFunClose: Bool { presentationActions != nil && usesAdaptiveContainer }
+
+  private func closeSearch() {
+    if let presentationActions { presentationActions.close() }
+    else { dismiss() }
+  }
+
+  private func selectRow(_ row: ConversationSearchRowState) {
+    guard let presentationActions else {
+      viewModel.select(row, completion: onSelect)
+      return
+    }
+    guard let attempt = presentationActions.beginSelection() else { return }
+    viewModel.select(row, mayHandleResult: attempt.isCurrent,
+                     completion: attempt.open, selectionDidFinish: attempt.finish)
   }
 }
 
@@ -204,15 +224,19 @@ private struct ConversationSearchRowView: View {
       .neCommonTheme(NEConversationCommonPresentation.commonTheme(for: token))
 
       VStack(alignment: .leading, spacing: 4) {
-        highlightedText(row.title, range: row.highlightedTitleRange, normalColor: token.primaryTextColor)
-          .font(.system(size: token.styleMode == .fun ? 17 : 14))
-          .lineLimit(1)
-          .truncationMode(.tail)
+        NETextSearchHighlightView(
+          text: row.title,
+          matchRange: row.highlightedTitleRange.map { NSRange($0, in: row.title) },
+          font: .system(size: token.styleMode == .fun ? 17 : 14),
+          baseColor: token.primaryTextColor
+        )
         if let subtitle = row.subtitle, !subtitle.isEmpty {
-          highlightedText(subtitle, range: row.highlightedSubtitleRange, normalColor: token.secondaryTextColor)
-            .font(.system(size: 12))
-            .lineLimit(1)
-            .truncationMode(.tail)
+          NETextSearchHighlightView(
+            text: subtitle,
+            matchRange: row.highlightedSubtitleRange.map { NSRange($0, in: subtitle) },
+            font: .system(size: 12),
+            baseColor: token.secondaryTextColor
+          )
         }
       }
 
@@ -225,24 +249,6 @@ private struct ConversationSearchRowView: View {
     .contentShape(Rectangle())
   }
 
-  private func highlightedText(_ text: String,
-                               range: Range<String.Index>?,
-                               normalColor: Color) -> Text {
-    guard let range, !range.isEmpty else {
-      return Text(text)
-        .foregroundColor(normalColor)
-    }
-
-    let prefix = String(text[..<range.lowerBound])
-    let match = String(text[range])
-    let suffix = String(text[range.upperBound...])
-    return Text(prefix)
-      .foregroundColor(normalColor)
-      + Text(match)
-      .foregroundColor(token.accentColor)
-      + Text(suffix)
-      .foregroundColor(normalColor)
-  }
 }
 
 private struct ConversationSearchSectionHeaderView: View {

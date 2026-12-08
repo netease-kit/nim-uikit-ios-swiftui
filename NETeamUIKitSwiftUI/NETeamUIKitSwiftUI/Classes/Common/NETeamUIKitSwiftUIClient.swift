@@ -22,6 +22,7 @@ public final class NETeamUIKitSwiftUIClient: ObservableObject {
 
   private init() {}
 
+  /// 初始化 Team 组件；宿主必须调用，内部会完成初始化埋点上报。
   public func setup() {
     setupLock.lock()
     let shouldSetup = !didSetup
@@ -34,8 +35,9 @@ public final class NETeamUIKitSwiftUIClient: ObservableObject {
     }
 
     ChatKitClient.shared.buryDataPoints(
-      NETeamUIKitSwiftUIConstants.telemetryComponentName,
-      language: NETeamUIKitSwiftUIConstants.telemetryLanguage
+      "TeamUIKitSwiftUI",
+      version: ChatKitClient.componentVersion(for: Bundle(for: NETeamUIKitSwiftUIClient.self),
+                                             fallback: imkitVersion)
     )
   }
 

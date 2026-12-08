@@ -2,15 +2,19 @@
 // Use of this source code is governed by a MIT license that can be
 // found in the LICENSE file.
 
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import NEChatUIKitSwiftUI
 import SwiftUI
 
 public struct ValidationListView: View {
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.neCommonLocalBackAction) private var localBackAction
+  @Environment(\.neAdaptiveNavigationContext) private var navigationContext
+  @Environment(\.neAdaptivePageSourceActions) private var sourceActions
   @Environment(\.scenePhase) private var scenePhase
   @StateObject private var viewModel: ValidationListViewModel
   @State private var isClearConfirmPresented = false
+  @State private var lifecycleID = UUID()
   private let token: ContactThemeToken
 
   public init(viewModel: ValidationListViewModel,
@@ -24,11 +28,12 @@ public struct ValidationListView: View {
       ContactSubpageHeaderView(
         title: NEContactUIKitSwiftUIBundle.localized("validation_message", value: "Verifications"),
         token: token,
-        onBack: { dismiss() }
+        onBack: { if let localBackAction { localBackAction() } else { dismiss() } },
+        adaptiveActions: [.init(label: .init(id: "validation.clear",
+          title: NEContactUIKitSwiftUIBundle.localized("clear", value: "Clear")),
+          perform: presentClearConfirmation)]
       ) {
-        Button {
-          isClearConfirmPresented = true
-        } label: {
+        Button(action: presentClearConfirmation) {
           Text(NEContactUIKitSwiftUIBundle.localized("clear", value: "Clear"))
             .font(.system(size: token.styleMode == .fun ? 16 : 14))
             .foregroundColor(Color(hex: 0x333333))
@@ -47,8 +52,10 @@ public struct ValidationListView: View {
     .background(token.pageBackground)
     .navigationBarBackButtonHidden(true)
     .toolbar(.hidden, for: .navigationBar)
-    .onAppear { viewModel.onAppear() }
-    .onDisappear { viewModel.onDisappear() }
+    .neAdaptivePageLifecycle(onAppear: { viewModel.onAppear() }, onDisappear: { viewModel.onDisappear() })
+    .neAdaptivePageLifecycleScope(sourceActions == nil ? nil : navigationContext.map {
+      .init(occurrenceID: lifecycleID, isPresented: $0.isPresented)
+    })
     .onChange(of: scenePhase) { phase in
       if phase == .background {
         viewModel.markRead()
@@ -69,6 +76,8 @@ public struct ValidationListView: View {
     )
   }
 
+  private func presentClearConfirmation() { isClearConfirmPresented = true }
+
   private var clearDialogState: NECommonDialogState? {
     guard isClearConfirmPresented else {
       return nil
@@ -88,12 +97,12 @@ public struct ValidationListView: View {
       actions: [
         NECommonDialogAction(
           id: "cancel",
-          title: NECommonUIKitSwiftUIBundle.localized("cancel", fallback: "Cancel"),
+          title: NEBaseUIKitSwiftUIBundle.localized("cancel", fallback: "Cancel"),
           role: .cancel
         ),
         NECommonDialogAction(
           id: "sure",
-          title: NECommonUIKitSwiftUIBundle.localized("sure", fallback: "Sure"),
+          title: NEBaseUIKitSwiftUIBundle.localized("sure", fallback: "Sure"),
           role: .normal
         ),
       ]

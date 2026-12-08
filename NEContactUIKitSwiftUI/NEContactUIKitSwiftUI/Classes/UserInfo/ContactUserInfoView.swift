@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 import NEChatUIKitSwiftUI
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import NIMSDK
 import SwiftUI
 
@@ -11,6 +11,11 @@ public struct ContactUserInfoView: View {
   @Environment(\.dismiss) private var dismiss
   @Environment(\.neCommonLocalBackAction) private var localBackAction
   @Environment(\.neChatChildRouteBackAction) private var chatRouteBackAction
+  @Environment(\.neAdaptiveNavigationContext) private var inheritedNavigationContext
+  @Environment(\.neAdaptivePageSourceActions) private var sourceActions
+  @Environment(\.neChatOwnedPresentationActions) private var ownedActions
+  @State private var sourceHostID = UUID()
+  @State private var lifecycleID = UUID()
   @StateObject private var viewModel: ContactUserInfoViewModel
   @State private var aliasDraft = ""
   @State private var isAliasEditorPresented = false
@@ -21,6 +26,8 @@ public struct ContactUserInfoView: View {
   private let token: ContactThemeToken
   private let clipboardService: NECommonClipboardService
   private let onOpenChat: ((String, String) -> Void)?
+  private let navigationContext: NEAdaptiveNavigationContext?
+  private let onOpenBotSubSessionList: ((ChatSessionContext) -> Void)?
 
   private var initials: String {
     NECommonAvatarDisplayResolver.initials(
@@ -33,10 +40,21 @@ public struct ContactUserInfoView: View {
               token: ContactThemeToken,
               clipboardService: NECommonClipboardService = NECommonClipboardServiceCenter.shared.current(),
               onOpenChat: ((String, String) -> Void)? = nil) {
+    self.init(viewModel: viewModel, token: token, clipboardService: clipboardService,
+              onOpenChat: onOpenChat, navigationContext: nil, onOpenBotSubSessionList: nil)
+  }
+
+  public init(viewModel: ContactUserInfoViewModel, token: ContactThemeToken,
+              clipboardService: NECommonClipboardService,
+              onOpenChat: ((String, String) -> Void)?,
+              navigationContext: NEAdaptiveNavigationContext?,
+              onOpenBotSubSessionList: ((ChatSessionContext) -> Void)?) {
     _viewModel = StateObject(wrappedValue: viewModel)
     self.token = token
     self.clipboardService = clipboardService
     self.onOpenChat = onOpenChat
+    self.navigationContext = navigationContext
+    self.onOpenBotSubSessionList = onOpenBotSubSessionList
   }
 
   public var body: some View {
@@ -60,7 +78,13 @@ public struct ContactUserInfoView: View {
     .background(token.pageBackground)
     .navigationBarBackButtonHidden(true)
     .toolbar(.hidden, for: .navigationBar)
-    .onAppear { viewModel.onAppear() }
+    .neAdaptivePageLifecycle(onAppear: {
+      viewModel.onAppear()
+      sourceHostID = UUID()
+      sourceActions?.appear(sourceHostID)
+    }, onDisappear: { sourceActions?.hide(sourceHostID) })
+    .neAdaptivePageLifecycleScope(ownedActions == nil ? nil : .init(occurrenceID: lifecycleID,
+      isPresented: activeNavigationContext?.isPresented ?? true))
     .onChange(of: viewModel.state.aliasSaveSucceeded) { succeeded in
       guard succeeded else {
         return
@@ -77,6 +101,8 @@ public struct ContactUserInfoView: View {
     }
     .navigationDestination(isPresented: $isAliasEditorPresented) {
       aliasEditor
+        .neAdaptiveNavigationPage(childNavigationContext)
+        .environment(\.neCommonLocalBackAction, nil)
     }
     .neCommonConfirmationDialog(
       deleteFriendDialogState,
@@ -124,6 +150,47 @@ public struct ContactUserInfoView: View {
       }
     )
     .environment(\.neChatChildRouteBackAction, nil)
+    .neAdaptiveNavigationPage(activeNavigationContext)
+  }
+
+  private var baseNavigationContext: NEAdaptiveNavigationContext? {
+    navigationContext ?? inheritedNavigationContext
+  }
+
+  private var activeNavigationContext: NEAdaptiveNavigationContext? {
+    var context = baseNavigationContext
+    context?.isPresented = baseNavigationContext?.isPresented == true && !isAliasEditorPresented
+    return context
+  }
+
+  private var childNavigationContext: NEAdaptiveNavigationContext? {
+    var context = baseNavigationContext
+    context?.depth += 1
+    // 子页由自己的 mounted 决定可见性；父页被 push 覆盖后 mounted 会变 false。
+    context?.isPresented = true
+    return context
+  }
+
+  private func openChat() {
+    guard let ownedActions else {
+      if let onOpenChat { onOpenChat(viewModel.state.accountId, viewModel.state.displayName) }
+      else { dismiss() }
+      return
+    }
+    guard let source = sourceActions?.capture(sourceHostID) else { return }
+    defer { source.finish() }
+    guard source.isCurrent(),
+          let conversationID = V2NIMConversationIdUtil.p2pConversationId(viewModel.state.accountId) else { return }
+    let context = ChatSessionContext(kind: viewModel.state.isRobot ? .botSubSession : .p2p,
+      conversationId: conversationID, title: viewModel.state.displayName,
+      sessionId: viewModel.state.accountId, sessionName: viewModel.state.displayName)
+    if viewModel.state.isRobot, let onOpenBotSubSessionList {
+      // Replacing the same native destination removes Profile while retaining
+      // Find Friend underneath, matching Swift's removeUserVC handoff.
+      onOpenBotSubSessionList(context)
+    } else if ownedActions.open(source, viewModel.state.isRobot ? .botSubSessionList(context) : .p2pChat(context)) {
+      dismiss()
+    }
   }
 
   private var deleteFriendDialogState: NECommonDialogState? {
@@ -138,7 +205,7 @@ public struct ContactUserInfoView: View {
       actions: [
         NECommonDialogAction(
           id: "cancel",
-          title: NECommonUIKitSwiftUIBundle.localized("cancel", fallback: "Cancel"),
+          title: NEBaseUIKitSwiftUIBundle.localized("cancel", fallback: "Cancel"),
           role: .cancel
         ),
         NECommonDialogAction(
@@ -264,11 +331,7 @@ public struct ContactUserInfoView: View {
         }
         VStack(spacing: 0) {
           actionButton(title: NEContactUIKitSwiftUIBundle.localized("chat", value: "Chat"), color: chatActionColor, showsSeparator: true) {
-            if let onOpenChat {
-              onOpenChat(viewModel.state.accountId, viewModel.state.displayName)
-            } else {
-              dismiss()
-            }
+            openChat()
           }
           actionButton(title: NEContactUIKitSwiftUIBundle.localized("delete_friend", value: "Delete Contact"), color: token.destructiveColor) {
             isDeleteConfirmPresented = true
@@ -278,11 +341,7 @@ public struct ContactUserInfoView: View {
         EmptyView()
       } else if viewModel.state.isRobot || viewModel.state.isAIUser {
         actionButton(title: NEContactUIKitSwiftUIBundle.localized("chat", value: "Chat"), color: chatActionColor) {
-          if let onOpenChat {
-            onOpenChat(viewModel.state.accountId, viewModel.state.displayName)
-          } else {
-            dismiss()
-          }
+          openChat()
         }
       } else {
         actionButton(title: NEContactUIKitSwiftUIBundle.localized("add_friend", value: "Add Contacts"), color: chatActionColor) {
@@ -377,7 +436,9 @@ public struct ContactUserInfoView: View {
         onBack: {
           aliasEditorFocused = false
           isAliasEditorPresented = false
-        }
+        },
+        adaptiveActions: [.init(label: .init(id: "contact.alias.save",
+          title: NEContactUIKitSwiftUIBundle.localized("save", value: "Save")), perform: saveAlias)]
       ) {
         Button {
           saveAlias()
@@ -514,7 +575,7 @@ public struct ContactUserInfoView: View {
       }
       identifierCopyToast = NECommonToastState(
         textKey: "copy_success",
-        fallbackText: NECommonUIKitSwiftUIBundle.localized("copy_success", fallback: "Copied!"),
+        fallbackText: NEBaseUIKitSwiftUIBundle.localized("copy_success", fallback: "Copied!"),
         level: .success
       )
     }

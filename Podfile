@@ -3,8 +3,7 @@ require_relative "PodConfigs/config_podspec.rb"
 
 platform :ios, YXConfig.deployment_target
 source 'https://github.com/CocoaPods/Specs.git'
-source 'ssh://git@g.hz.netease.com:22222/yunxin-app/specs.git'
-source 'ssh://git@g.hz.netease.com:22222/nim_ios/Specs.git'
+source 'https://github.com/netease-im/Specs.git'
 
 target 'app' do
   use_frameworks!
@@ -13,27 +12,29 @@ target 'app' do
   pod 'NEChatKit', YXConfig.imuikit_version
 
   # SwiftUI UI 组件
-  pod 'NECommonUIKitSwiftUI', YXConfig.imuikit_version         # 通用 UI 组件（基础层）
-  pod 'NEChatUIKitSwiftUI', YXConfig.imuikit_version           # 聊天组件
-  pod 'NEConversationUIKitSwiftUI', YXConfig.imuikit_version   # 会话列表组件
-  pod 'NEContactUIKitSwiftUI', YXConfig.imuikit_version        # 通讯录组件
-  pod 'NETeamUIKitSwiftUI', YXConfig.imuikit_version           # 群组管理组件
+  pod 'NEBaseUIKitSwiftUI', YXConfig.swiftui_uikit_version         # 通用 UI 组件（基础层）
+  pod 'NEAdaptiveUIKitSwiftUI', YXConfig.swiftui_uikit_version        # 折叠屏外壳（可选）
+  pod 'NEChatUIKitSwiftUI', YXConfig.swiftui_uikit_version           # 聊天组件
+  pod 'NEConversationUIKitSwiftUI', YXConfig.swiftui_uikit_version   # 会话列表组件
+  pod 'NEContactUIKitSwiftUI', YXConfig.swiftui_uikit_version        # 通讯录组件
+  pod 'NETeamUIKitSwiftUI', YXConfig.swiftui_uikit_version           # 群组管理组件
 
   # 扩展库 - AI 划词搜索
-  pod 'NEAISearchKitSwiftUI', YXConfig.imuikit_version
+  pod 'NEAISearchKitSwiftUI', YXConfig.swiftui_uikit_version
 
   # 扩展库 - 呼叫组件（与 UIKit Demo 保持一致）
   pod 'NERtcSDK/RtcBasic'
   pod 'NERtcSDK/Nenn'
   pod 'NERtcSDK/Segment'
-  pod 'NERtcCallKit/NOS_Special', '4.1.0'
-  pod 'NERtcCallUIKit/NOS_Special', '4.1.0'
+  pod 'NERtcCallKit/NOS_Special', '4.8.9'
+  pod 'NERtcCallUIKit/NOS_Special', '4.8.9'
 
   # Demo 专用
   pod 'ZLPhotoBrowser'
 
   # 如果需要查看 UI 部分源码，请注释掉以上 SwiftUI UI 组件在线依赖，打开下面的本地依赖
-#  pod 'NECommonUIKitSwiftUI', :path => 'NECommonUIKitSwiftUI/NECommonUIKitSwiftUI.podspec'
+#  pod 'NEBaseUIKitSwiftUI', :path => 'NEBaseUIKitSwiftUI/NEBaseUIKitSwiftUI.podspec'
+#  pod 'NEAdaptiveUIKitSwiftUI', :path => 'NEAdaptiveUIKitSwiftUI/NEAdaptiveUIKitSwiftUI.podspec'
 #  pod 'NEChatUIKitSwiftUI', :path => 'NEChatUIKitSwiftUI/NEChatUIKitSwiftUI.podspec'
 #  pod 'NEConversationUIKitSwiftUI', :path => 'NEConversationUIKitSwiftUI/NEConversationUIKitSwiftUI.podspec'
 #  pod 'NEContactUIKitSwiftUI', :path => 'NEContactUIKitSwiftUI/NEContactUIKitSwiftUI.podspec'

@@ -2,8 +2,10 @@
 // Use of this source code is governed by a MIT license that can be
 // found in the LICENSE file.
 
+import Combine
 import Foundation
 import NEChatKit
+import NEBaseUIKitSwiftUI
 
 public enum P2PSettingPhase: Equatable {
   case idle
@@ -204,6 +206,14 @@ public final class P2PSettingViewModel: ObservableObject {
   }
 
   public func createDiscuss() {
+    createDiscuss(beginPresentation: nil, pageOccurrenceID: nil,
+                  ownedSelectionHandler: nil, openOwned: nil)
+  }
+
+  func createDiscuss(beginPresentation: (() -> NEAdaptivePresentationSource?)?,
+                     pageOccurrenceID: UUID?,
+                     ownedSelectionHandler: ChatP2PDiscussSelectionHandling?,
+                     openOwned: ((NEAdaptivePresentationSource, ChatSessionContext) -> Bool)?) {
     guard let snapshot = state.snapshot else {
       return
     }
@@ -215,7 +225,7 @@ public final class P2PSettingViewModel: ObservableObject {
       showNetworkErrorToast()
       return
     }
-    guard let selectionHandler = config.p2pDiscussSelectionHandler else {
+    guard let selectionHandler = ownedSelectionHandler ?? config.p2pDiscussSelectionHandler else {
       state.toast = ChatToastState(
         message: NEChatUIKitSwiftUIBundle.localized("chat_discuss_selection_requires_boundary", value: "Discuss member selection requires a SwiftUI host selector."),
         style: .warning
@@ -223,6 +233,13 @@ public final class P2PSettingViewModel: ObservableObject {
       return
     }
 
+    let source: NEAdaptivePresentationSource?
+    if let beginPresentation {
+      guard selectionHandler is ChatP2PDiscussOwnedSelectionHandling,
+            pageOccurrenceID != nil, openOwned != nil,
+            let captured = beginPresentation() else { return }
+      source = captured
+    } else { source = nil }
     state.isCreatingDiscuss = true
     let generation = nextDiscussGeneration()
     let request = ChatP2PDiscussSelectionRequest(
@@ -232,23 +249,34 @@ public final class P2PSettingViewModel: ObservableObject {
       limit: snapshot.discussMemberLimit,
       allowsAIUser: IMKitConfigCenter.shared.enableAIUser
     )
-    selectionHandler.selectDiscussMembers(request: request) { [weak self] result in
+    let completion: (Result<ChatP2PDiscussSelectionResult, Error>) -> Void = { [weak self] result in
       Task { @MainActor in
         guard let self, self.discussGeneration == generation else {
+          source?.finish()
           return
         }
         switch result {
         case let .success(selection):
           guard !selection.selectedAccountIds.isEmpty else {
             self.state.isCreatingDiscuss = false
+            source?.finish()
             return
           }
-          self.submitDiscussSelection(selection, generation: generation)
+          self.submitDiscussSelection(selection, generation: generation,
+                                      source: source, openOwned: openOwned)
         case let .failure(error):
           self.state.isCreatingDiscuss = false
-          self.state.toast = self.toast(for: error)
+          defer { source?.finish() }
+          if source == nil || source?.isCurrent() == true { self.state.toast = self.toast(for: error) }
         }
       }
+    }
+    if let source, let pageOccurrenceID,
+       let owned = selectionHandler as? ChatP2PDiscussOwnedSelectionHandling {
+      owned.selectDiscussMembers(request: request, source: source,
+                                 pageOccurrenceID: pageOccurrenceID, completion: completion)
+    } else {
+      selectionHandler.selectDiscussMembers(request: request, completion: completion)
     }
   }
 
@@ -262,10 +290,13 @@ public final class P2PSettingViewModel: ObservableObject {
     }
   }
 
-  private func submitDiscussSelection(_ selection: ChatP2PDiscussSelectionResult, generation: Int) {
+  private func submitDiscussSelection(_ selection: ChatP2PDiscussSelectionResult, generation: Int,
+                                      source: NEAdaptivePresentationSource?,
+                                      openOwned: ((NEAdaptivePresentationSource, ChatSessionContext) -> Bool)?) {
     guard networkOperationGuard() else {
       state.isCreatingDiscuss = false
-      showNetworkErrorToast()
+      defer { source?.finish() }
+      if source == nil || source?.isCurrent() == true { showNetworkErrorToast() }
       return
     }
     repo.createSwiftUIDiscuss(
@@ -274,10 +305,10 @@ public final class P2PSettingViewModel: ObservableObject {
       selectedNames: selection.selectedNames
     ) { [weak self] result, error in
       Task { @MainActor in
-        guard let self, self.discussGeneration == generation else {
-          return
-        }
+        defer { source?.finish() }
+        guard let self, self.discussGeneration == generation else { return }
         self.state.isCreatingDiscuss = false
+        guard source == nil || source?.isCurrent() == true else { return }
         if let error {
           self.state.toast = self.toast(for: error)
         } else if let result, let conversationId = result.conversationId {
@@ -292,7 +323,8 @@ public final class P2PSettingViewModel: ObservableObject {
             sessionId: result.teamId,
             sessionName: result.name
           )
-          self.onOpenTeamChat(context)
+          if let source { _ = openOwned?(source, context) }
+          else { self.onOpenTeamChat(context) }
         }
       }
     }

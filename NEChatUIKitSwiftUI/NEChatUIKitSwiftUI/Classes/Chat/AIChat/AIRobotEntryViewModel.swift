@@ -2,6 +2,7 @@
 // Use of this source code is governed by a MIT license that can be
 // found in the LICENSE file.
 
+import Combine
 import Foundation
 import NEChatKit
 import NIMSDK
@@ -32,13 +33,19 @@ public final class AIRobotEntryViewModel: ObservableObject {
     robotManager.loadAll { [weak self] error in
       Task { @MainActor in
         if let error {
-          self?.phase = .failed(
-            NEChatErrorMessageMapper.errorState(
-              for: error,
-              fallbackKey: "ai_robot_load_failed",
-              fallbackValue: "Failed to load AI robots"
+          // Keep an already-rendered cache visible when refresh fails. The
+          // error is still surfaced as a toast and can be retried explicitly.
+          if self?.rows.isEmpty != false {
+            self?.phase = .failed(
+              NEChatErrorMessageMapper.errorState(
+                for: error,
+                fallbackKey: "ai_robot_load_failed",
+                fallbackValue: "Failed to load AI robots"
+              )
             )
-          )
+          } else {
+            self?.phase = .loaded
+          }
           self?.toast = NEChatErrorMessageMapper.toast(
             for: error,
             fallbackKey: "ai_robot_load_failed",

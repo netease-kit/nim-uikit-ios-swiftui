@@ -14,7 +14,7 @@ final class AppDependencyContainer: ObservableObject {
     /// Access the global application environment.
     let environment: AppEnvironment
 
-    init(environment: AppEnvironment = .shared) {
-        self.environment = environment
+    init(environment: AppEnvironment? = nil) {
+        self.environment = environment ?? .shared
     }
 }

@@ -24,6 +24,8 @@ public struct TeamMemberListState: Equatable {
   public var pendingRemoveMember: NETeamSwiftUIMemberState?
   public var isUpdating: Bool
   public var isInviting: Bool
+  public var isLoadingMembers: Bool
+  public var memberLoadErrorMessage: String?
   public var toast: NETeamToastState?
 
   public init(teamId: String = "",
@@ -44,6 +46,8 @@ public struct TeamMemberListState: Equatable {
               pendingRemoveMember: NETeamSwiftUIMemberState? = nil,
               isUpdating: Bool = false,
               isInviting: Bool = false,
+              isLoadingMembers: Bool = false,
+              memberLoadErrorMessage: String? = nil,
               toast: NETeamToastState? = nil) {
     self.teamId = teamId
     self.kind = kind
@@ -63,6 +67,8 @@ public struct TeamMemberListState: Equatable {
     self.pendingRemoveMember = pendingRemoveMember
     self.isUpdating = isUpdating
     self.isInviting = isInviting
+    self.isLoadingMembers = isLoadingMembers
+    self.memberLoadErrorMessage = memberLoadErrorMessage
     self.toast = toast
   }
 

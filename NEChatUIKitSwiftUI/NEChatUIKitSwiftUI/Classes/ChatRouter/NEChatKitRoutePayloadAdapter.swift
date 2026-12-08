@@ -121,7 +121,7 @@ public enum NEChatSwiftUIRoutePayloadAdapter {
           kind: .create,
           bot: request.allParams["bot"] as? V2NIMUserAIBot,
           defaultName: request.allParams["defaultName"] as? String,
-          autoBindQrCode: request.allParams["autoBindQrCode"] as? String,
+          autoBindQrCode: qrCodeValue(from: request.allParams["autoBindQrCode"] as? String),
           sourceURL: url
         )
       )
@@ -157,7 +157,7 @@ public enum NEChatSwiftUIRoutePayloadAdapter {
       return .aiRobot(
         .init(
           kind: .bind,
-          autoBindQrCode: request.allParams["qrCode"] as? String,
+          autoBindQrCode: qrCodeValue(from: request.allParams["qrCode"] as? String),
           previousBoundAccid: request.allParams["previousBoundAccid"] as? String,
           sourceURL: url
         )
@@ -166,6 +166,23 @@ public enum NEChatSwiftUIRoutePayloadAdapter {
     default:
       return .unsupported(url: url, reason: "unsupported_chat_route")
     }
+  }
+
+  /// UIKit's bind route accepts the complete QR payload and extracts the UUID
+  /// before it reaches AIRepo. Keep the SwiftUI route adapter compatible with
+  /// both that payload and callers that already provide the UUID.
+  private static func qrCodeValue(from rawValue: String?) -> String? {
+    guard let rawValue, !rawValue.isEmpty else {
+      return nil
+    }
+    guard let data = rawValue.data(using: .utf8),
+          let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+      return rawValue
+    }
+    guard let qrCode = dict["qrCode"] as? String, !qrCode.isEmpty else {
+      return nil
+    }
+    return qrCode
   }
 
   private static func chatContext(kind: ChatSessionKind,

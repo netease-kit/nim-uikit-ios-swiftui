@@ -2,7 +2,7 @@
 // Use of this source code is governed by a MIT license that can be
 // found in the LICENSE file.
 
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import SwiftUI
 
 public enum FunConversationThemeToken {
@@ -14,7 +14,8 @@ public enum FunConversationThemeToken {
     token.rowStickTopBackground = NEUIKitSwiftUIStyle.ColorToken.funBackground
     token.rowSeparatorColor = NEUIKitSwiftUIStyle.ColorToken.funListLineBorder
     token.accentColor = NEUIKitSwiftUIStyle.ColorToken.funTheme
-    token.topActionColor = NEUIKitSwiftUIStyle.ColorToken.funTheme
+    // 对齐 UIKit：置顶操作固定蓝色 0x337EFF（普通/Fun 皮肤相同）。
+    token.topActionColor = Color(hex: 0x337EFF)
     token.destructiveColor = Color(hex: 0xE75E58)
     token.popoverBackground = Color(hex: 0x4C4C4C)
     token.popoverTextColor = .white

@@ -11,6 +11,7 @@ import NETeamUIKitSwiftUI
 /// Root view for the Conversation tab.
 struct ConversationTabRootView: View {
     @EnvironmentObject var environment: AppEnvironment
+    @Environment(\.neAdaptiveViewport) private var adaptiveViewport
     @StateObject private var viewModel: ConversationListViewModel
     @State private var legacyRoutePath = [LegacyRoute]()
     private let isActive: Bool
@@ -37,30 +38,12 @@ struct ConversationTabRootView: View {
                         }
                     }
                 ) {
-                    ConversationActionRouteHostView {
-                        makeConversationView()
-                    }
+                    DemoConversationRootContent(viewModel: viewModel)
                 }
             }
         }
         .onAppear {
-            installTeamChatRouteHandlers()
-        }
-    }
-
-    @MainActor
-    private func makeConversationView() -> some View {
-        let style = environment.themeMode.conversationStyleMode
-        let token: ConversationThemeToken = style == .fun ? .fun : .normal
-        return ConversationListView(viewModel: viewModel, token: token)
-    }
-
-    private func installTeamChatRouteHandlers() {
-        NETeamUIKitSwiftUIClient.shared.onOpenPinMessages = { conversationId in
-            NEChatUIKitSwiftUIClient.shared.router.enqueue(.pinMessages(conversationId: conversationId))
-        }
-        NETeamUIKitSwiftUIClient.shared.onOpenHistorySearch = { conversationId in
-            NEChatUIKitSwiftUIClient.shared.router.enqueue(.historySearch(conversationId: conversationId))
+            installDemoTeamChatRouteHandlers()
         }
     }
 }
@@ -70,17 +53,6 @@ private extension ConversationSwiftUIConfig {
         var next = self
         next.mode = mode
         return next
-    }
-}
-
-private extension ThemeMode {
-    var conversationStyleMode: ConversationStyleMode {
-        switch self {
-        case .normal:
-            return .normal
-        case .fun:
-            return .fun
-        }
     }
 }
 

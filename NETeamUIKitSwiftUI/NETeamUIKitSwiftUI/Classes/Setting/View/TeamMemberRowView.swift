@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 import NEChatKit
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import SwiftUI
 
 public struct TeamMemberRowView: View {
@@ -14,6 +14,7 @@ public struct TeamMemberRowView: View {
   public var teamType: NETeamSwiftUITeamType
   public var displayScope: NETeamMemberDisplayScope
   public var config: NETeamSwiftUIConfig
+  public var searchKeyword: String
   public var onTap: (() -> Void)?
   public var trailingAction: AnyView?
 
@@ -24,6 +25,7 @@ public struct TeamMemberRowView: View {
               teamType: NETeamSwiftUITeamType = .normal,
               displayScope: NETeamMemberDisplayScope = .all,
               config: NETeamSwiftUIConfig = NETeamSwiftUIConfigCenter.shared.current(),
+              searchKeyword: String = "",
               onTap: (() -> Void)? = nil,
               trailingAction: AnyView? = nil) {
     self.member = member
@@ -33,6 +35,7 @@ public struct TeamMemberRowView: View {
     self.teamType = teamType
     self.displayScope = displayScope
     self.config = config
+    self.searchKeyword = searchKeyword
     self.onTap = onTap
     self.trailingAction = trailingAction
   }
@@ -44,6 +47,7 @@ public struct TeamMemberRowView: View {
                                     teamType: NETeamSwiftUITeamType = .normal,
                                     displayScope: NETeamMemberDisplayScope = .all,
                                     config: NETeamSwiftUIConfig = NETeamSwiftUIConfigCenter.shared.current(),
+                                    searchKeyword: String = "",
                                     onTap: (() -> Void)? = nil,
                                     @ViewBuilder trailingAction: () -> TrailingAction) {
     self.member = member
@@ -53,6 +57,7 @@ public struct TeamMemberRowView: View {
     self.teamType = teamType
     self.displayScope = displayScope
     self.config = config
+    self.searchKeyword = searchKeyword
     self.onTap = onTap
     self.trailingAction = AnyView(trailingAction())
   }
@@ -162,20 +167,52 @@ public struct TeamMemberRowView: View {
     if let customContent = config.memberRowContentProvider?(context) {
       customContent
     } else {
-      Text(member.displayName)
-        .font(.system(size: 16))
-        .foregroundStyle(token.primaryText)
-        .lineLimit(1)
-        .truncationMode(.tail)
-
-      if config.shouldShowMemberAccountId(context), shouldShowAccountIdText {
-        Text(member.accountId)
-          .font(.system(size: 12))
-          .foregroundStyle(token.secondaryText)
+      if let searchResult {
+        VStack(alignment: .leading, spacing: 1) {
+          NETextSearchHighlightView(
+            text: searchResult.primaryDisplayText,
+            matchRange: searchResult.primaryDisplayMatchRange,
+            font: .system(size: 16),
+            baseColor: token.primaryText
+          )
+          if let secondary = searchResult.secondaryDisplayText {
+            NETextSearchHighlightView(
+              text: secondary,
+              matchRange: searchResult.secondaryDisplayMatchRange,
+              font: .system(size: 12),
+              baseColor: token.secondaryText
+            )
+          }
+        }
+      } else {
+        Text(member.displayName)
+          .font(.system(size: 16))
+          .foregroundColor(token.primaryText)
           .lineLimit(1)
-          .truncationMode(.middle)
+          .truncationMode(.tail)
+
+        if config.shouldShowMemberAccountId(context), shouldShowAccountIdText {
+          Text(member.accountId)
+            .font(.system(size: 12))
+            .foregroundColor(token.secondaryText)
+            .lineLimit(1)
+            .truncationMode(.middle)
+        }
       }
     }
+  }
+
+  private var searchResult: NETeamMemberSearchResult? {
+    guard !searchKeyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+      return nil
+    }
+    return NETeamMemberSearchMatcher.result(
+      keyword: searchKeyword,
+      teamNick: member.teamNick,
+      friendAlias: member.friendAlias,
+      userNickname: member.userNickname,
+      accountId: member.accountId
+    )
   }
 
   @ViewBuilder
@@ -329,5 +366,36 @@ public struct TeamMemberRowView: View {
   private var isEnglish: Bool {
     let languageCode = Locale.current.languageCode?.lowercased() ?? ""
     return languageCode.hasPrefix("en")
+  }
+}
+
+struct NETeamVisibleMemberFrame: Equatable {
+  let accountId: String
+  let frame: CGRect
+}
+
+struct NETeamVisibleMemberFramePreferenceKey: PreferenceKey {
+  static var defaultValue = [NETeamVisibleMemberFrame]()
+
+  static func reduce(value: inout [NETeamVisibleMemberFrame],
+                     nextValue: () -> [NETeamVisibleMemberFrame]) {
+    value.append(contentsOf: nextValue())
+  }
+}
+
+extension View {
+  func neTeamVisibleMemberFrame(accountId: String,
+                                coordinateSpace: String) -> some View {
+    background {
+      GeometryReader { geometry in
+        Color.clear.preference(
+          key: NETeamVisibleMemberFramePreferenceKey.self,
+          value: [NETeamVisibleMemberFrame(
+            accountId: accountId,
+            frame: geometry.frame(in: .named(coordinateSpace))
+          )]
+        )
+      }
+    }
   }
 }

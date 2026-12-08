@@ -2,7 +2,7 @@
 // Use of this source code is governed by a MIT license that can be
 // found in the LICENSE file.
 
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import SwiftUI
 
 struct ConversationNetworkBannerView: View {
@@ -12,7 +12,7 @@ struct ConversationNetworkBannerView: View {
     HStack(spacing: 18) {
       NECommonIconView(
         imageName: "error",
-        bundle: NECommonUIKitSwiftUIBundle.bundle,
+        bundle: NEBaseUIKitSwiftUIBundle.bundle,
         renderingMode: .original,
         size: CGSize(width: 20, height: 20),
         foregroundColor: token.networkBrokenTitleColor,

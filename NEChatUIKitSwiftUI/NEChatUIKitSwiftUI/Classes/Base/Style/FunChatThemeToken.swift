@@ -2,7 +2,7 @@
 // Use of this source code is governed by a MIT license that can be
 // found in the LICENSE file.
 
-import NECommonUIKitSwiftUI
+import NEBaseUIKitSwiftUI
 import SwiftUI
 
 public enum FunChatThemeToken {
@@ -74,9 +74,6 @@ public enum FunChatThemeToken {
         // funChatInputMuteBg: #E0E0E0
         t.mutedInputBackground = Color(hex: 0xE0E0E0)
 
-        // funChatTranslationTagColor: #656A72
-        t.translationTagColor = NEUIKitSwiftUIStyle.ColorToken.teamOwnerText
-        t.translationDividerColor = Color.black.opacity(0.08)
 
         // chat_file_size: (254, 56)
         t.fileBubbleWidth = 254

@@ -13,6 +13,7 @@ public final class NEContactUIKitSwiftUIClient {
 
   private init() {}
 
+  /// 初始化 Contact 组件；宿主必须调用，内部会完成初始化埋点上报。
   public func setup(config: ContactSwiftUIConfig = ContactSwiftUIConfig()) {
     self.config = config
     ContactSwiftUIConfigCenter.shared.update(config)
@@ -29,8 +30,9 @@ public final class NEContactUIKitSwiftUIClient {
       return
     }
     ChatKitClient.shared.buryDataPoints(
-      NEContactUIKitSwiftUIConstants.telemetryComponentName,
-      language: NEContactUIKitSwiftUIConstants.telemetryLanguage
+      "ContactUIKitSwiftUI",
+      version: ChatKitClient.componentVersion(for: Bundle(for: NEContactUIKitSwiftUIClient.self),
+                                             fallback: imkitVersion)
     )
     didReportInitialization = true
   }
