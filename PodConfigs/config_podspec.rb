@@ -3,11 +3,11 @@
 module YXConfig
   # NEChatKit 数据层版本；SwiftUI UI 组件使用独立的 swiftui_uikit_version。
   def self.imuikit_version
-    "10.9.78"
+    "10.9.79"
   end
 
   def self.swiftui_uikit_version
-    "10.9.30-beta2"
+    "10.9.30-beta3"
   end
 
   def self.deployment_target

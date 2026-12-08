@@ -6,7 +6,7 @@ import Foundation
 import Combine
 import NEChatKit
 
-public final class NEAISearchSwiftUIClient: NSObject, ObservableObject {
+public final class NEAISearchSwiftUIClient: NSObject, ObservableObject, XKitService {
   public static let shared = NEAISearchSwiftUIClient()
 
   @Published public var activeRoute: AIWordSearchRoute?
@@ -16,7 +16,9 @@ public final class NEAISearchSwiftUIClient: NSObject, ObservableObject {
   @Published public private(set) var columnHostCount = 0
 
   public let serviceName: String = NEAISearchPlugin
-  public let versionName: String = NEAISearchSwiftUIConstants.pluginVersion
+  /// 模块注册事件使用组件版本，与组件初始化埋点的版本口径保持一致。
+  public let versionName: String = ChatKitClient.componentVersion(for: Bundle(for: NEAISearchSwiftUIClient.self),
+                                                                 fallback: imkitVersion)
   public let appKey: String = IMKitClient.instance.appKey()
   private let setupLock = NSLock()
   private var didSetup = false
@@ -38,6 +40,7 @@ public final class NEAISearchSwiftUIClient: NSObject, ObservableObject {
     }
 
     IMKitPluginManager.shared.registerSwiftPlugin(serviceName, self)
+    XKitServiceManager.getInstance().registerService(serviceName, service: self)
     ChatKitClient.shared.buryDataPoints(
       "AISearchKitSwiftUI",
       version: ChatKitClient.componentVersion(for: Bundle(for: NEAISearchSwiftUIClient.self),

@@ -54,25 +54,25 @@ open app.xcworkspace
 source 'https://github.com/CocoaPods/Specs.git'
 source 'https://github.com/netease-im/Specs.git'
 
-pod 'NEChatKit', '10.9.78'
+pod 'NEChatKit', '10.9.79'
 
-pod 'NEBaseUIKitSwiftUI', '10.9.30-beta2'
-pod 'NEChatUIKitSwiftUI', '10.9.30-beta2'
-pod 'NEConversationUIKitSwiftUI', '10.9.30-beta2'
-pod 'NEContactUIKitSwiftUI', '10.9.30-beta2'
-pod 'NETeamUIKitSwiftUI', '10.9.30-beta2'
+pod 'NEBaseUIKitSwiftUI', '10.9.30-beta3'
+pod 'NEChatUIKitSwiftUI', '10.9.30-beta3'
+pod 'NEConversationUIKitSwiftUI', '10.9.30-beta3'
+pod 'NEContactUIKitSwiftUI', '10.9.30-beta3'
+pod 'NETeamUIKitSwiftUI', '10.9.30-beta3'
 
 # 折叠屏可选
-pod 'NEAdaptiveUIKitSwiftUI', '10.9.30-beta2'
+pod 'NEAdaptiveUIKitSwiftUI', '10.9.30-beta3'
 
 # AI 划词搜索可选
-pod 'NEAISearchKitSwiftUI', '10.9.30-beta2'
+pod 'NEAISearchKitSwiftUI', '10.9.30-beta3'
 ```
 
-如果提示找不到 `10.9.30-beta2`，先执行：
+如果提示找不到 `10.9.30-beta3`，先执行：
 
 ```bash
-pod repo update netease-im
+pod repo update netease-im-specs
 pod install
 ```
 
